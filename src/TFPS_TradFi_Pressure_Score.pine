@@ -1,0 +1,2865 @@
+//@version=6
+indicator(
+    "TFPS - TradFi Pressure Score",
+    shorttitle="TFPS",
+    overlay=false,
+    max_lines_count=500,
+    max_labels_count=500
+)
+// -----------------------------------------------------------------------------
+// TFPS v90 1.3 | TradFi Pressure Score
+// Developed by Jorge Steffen | ayana aiLab (with Qwen4 local and Sol for analysis and testing)
+// Copyright (c) 2026 Jorge Steffen
+// SPDX-License-Identifier: Apache-2.0
+//
+// TFPS describes Bitcoin's macro environment through equity risk appetite (SPY),
+// market stress (VIX), US dollar strength (DXY) and Treasury yields (US10Y).
+//
+// STATE    | Weighted balance of macro support and headwinds.
+// IMPULSE  | Weighted change in macro pressure from newly confirmed observations.
+// COUPLING | Historical co-movement over matching BTC and TradFi return intervals.
+//
+// Robust normalization and adaptive weighting combine the sources into bounded
+// scores. The default hourly analysis provides a common horizon across markets,
+// independent of the chart resolution where supported. Session-aware freshness
+// distinguishes scheduled closures from potential data outages.
+// See the handbook for interpretation and the validation report for evidence.
+// -----------------------------------------------------------------------------
+// 01 / Shared helpers
+// Formatting helpers for consistent dashboard text and unavailable values.
+f_onum(float x) => na(x) ? "na" : str.tostring(x, "0.##########")
+f_obool(bool x) => x ? "1" : "0"
+
+f_duration_label(int bars, int tf_sec) =>
+    int total_sec = bars * tf_sec
+    string out = total_sec % 86400 == 0 ? str.tostring(int(total_sec / 86400)) + "D" : total_sec % 3600 == 0 ? str.tostring(int(total_sec / 3600)) + "h" : total_sec % 60 == 0 ? str.tostring(int(total_sec / 60)) + "m" : str.tostring(total_sec) + "s"
+    out
+
+// Bound the score smoothly with tanh; clamp the exponent to prevent overflow.
+f_tanh(float x) =>
+    float clamped = math.max(-50.0, math.min(50.0, x))
+    float e2x = math.exp(2.0 * clamped)
+    (e2x - 1.0) / (e2x + 1.0)
+
+// Information coefficient (IC): Pearson correlation of a stored signal with
+// its later BTC return. Read the latest [signal, return] pairs with sufficient
+// sample size and nonzero variance. This is an in-sample association.
+f_compute_ic(float[] pairs, int max_pairs) =>
+    int n = array.size(pairs)
+    int total_pairs = n / 2
+    int lim = math.min(total_pairs, max_pairs)
+    int start_pair = total_pairs - lim
+    float sum_s = 0.0
+    float sum_r = 0.0
+    float sum_ss = 0.0
+    float sum_rr = 0.0
+    float sum_sr = 0.0
+    int cnt = 0
+    if lim > 0
+        for i = start_pair to total_pairs - 1
+            float s = array.get(pairs, 2 * i)
+            float r = array.get(pairs, 2 * i + 1)
+            if not na(s) and not na(r)
+                sum_s += s
+                sum_r += r
+                sum_ss += s * s
+                sum_rr += r * r
+                sum_sr += s * r
+                cnt += 1
+    float result = na
+    if lim >= 20 and cnt >= 20
+        float ms = sum_s / cnt
+        float mr = sum_r / cnt
+        float cov = sum_sr / cnt - ms * mr
+        float vs = sum_ss / cnt - ms * ms
+        float vr = sum_rr / cnt - mr * mr
+        if vs > 1e-10 and vr > 1e-10
+            result := cov / math.sqrt(vs * vr)
+    result
+
+// Count usable pairs within the same rolling window as the IC estimate.
+f_count_valid(float[] pairs, int max_pairs) =>
+    int n = array.size(pairs)
+    int total_pairs = n / 2
+    int lim = math.min(total_pairs, max_pairs)
+    int start_pair = total_pairs - lim
+    int cnt = 0
+    if lim > 0
+        for i = start_pair to total_pairs - 1
+            if not na(array.get(pairs, 2 * i)) and not na(array.get(pairs, 2 * i + 1))
+                cnt += 1
+    cnt
+
+// Wrap dashboard text at word boundaries without changing model values.
+f_wrap_text(string txt, int max_chars) =>
+    array<string> words = str.split(txt, " ")
+    string result = ""
+    string line = ""
+    for word in words
+        string candidate = str.length(line) == 0 ? word : line + " " + word
+        if str.length(candidate) > max_chars and str.length(line) > 0
+            result += (str.length(result) > 0 ? "\n" : "") + line
+            line := word
+        else
+            line := candidate
+    if str.length(line) > 0
+        result += (str.length(result) > 0 ? "\n" : "") + line
+    result
+
+// 02 / Confirmed source observations
+// Return the last completed source bar's price, timestamps, SMA20, and
+// rolling quartiles for log distance from SMA20 and log return (11 fields).
+// Calculate returns in the source timeframe to preserve their time unit.
+f_factor_bundle() =>
+    float _sma20 = ta.sma(close, 20)
+    float _state_raw = math.log(close / _sma20)
+    float _impulse_raw = math.log(close / close[1])
+    [close[1], time[1], time_close[1], _sma20[1], ta.percentile_linear_interpolation(_state_raw, 50, 25.0)[1], ta.percentile_linear_interpolation(_state_raw, 50, 50.0)[1], ta.percentile_linear_interpolation(_state_raw, 50, 75.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 25.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 50.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 75.0)[1], _impulse_raw[1]]
+
+// 03 / User settings and timeframes
+// Model inputs determine the analysis horizon, feeds and weights.
+// The default is one hour; rendering controls are independent of calculations.
+string grp_quick    = "1. QUICK START"
+string grp_sources  = "2. MACRO SOURCES"
+string grp_coup     = "3. COUPLING & EVIDENCE"
+string grp_visual   = "4. VISUAL EXPERIENCE"
+string grp_model    = "5. ADVANCED MODEL"
+string grp_research = "6. RESEARCH / DIAGNOSTICS"
+
+bool follow_chart_tf = input.bool(false, "Follow chart timeframe", group=grp_quick, tooltip="Use the chart's timeframe for TFPS calculations. Leave this off to keep the macro model at 1 hour, even when viewing Bitcoin on a 5-minute chart. Changing this setting changes the observations used by the model.")
+string fixed_model_tf = input.timeframe("60", "Fixed analysis timeframe", group=grp_quick, active=not follow_chart_tf, tooltip="Choose how often TFPS samples the four markets when 'Follow chart timeframe' is off. The default 60 minutes gives a consistent macro view on 5m, 15m and 1h charts. The analysis timeframe should not be shorter than the chart timeframe.")
+string model_tf = follow_chart_tf ? timeframe.period : fixed_model_tf
+
+int model_tf_sec = timeframe.in_seconds(model_tf)
+int chart_tf_sec = timeframe.in_seconds(timeframe.period)
+
+bool same_topo = chart_tf_sec == model_tf_sec
+bool fine_topo = chart_tf_sec < model_tf_sec
+bool coarse_topo = chart_tf_sec > model_tf_sec
+
+var label topo_warn = na
+if barstate.islast
+    if not na(topo_warn)
+        label.delete(topo_warn)
+        topo_warn := na
+    if coarse_topo
+        topo_warn := label.new(bar_index, na, "Chart TF > Analysis TF\nUNSUPPORTED\nChoose Chart mode or a Fixed TF >= chart TF",
+            color=color.new(color.orange, 10), textcolor=color.white,
+            style=label.style_label_down, size=size.normal)
+
+// Different venues can publish the same instrument on different schedules.
+// The selected BTC reference feed supplies IC and coupling returns independently
+// of the chart symbol.
+string spx_ticker   = input.symbol("AMEX:SPY", "Risk Appetite (SPY)", group=grp_sources, tooltip="Choose the S&P 500 ETF price feed used as a gauge of equity-market risk appetite. Rising SPY prices generally contribute toward a more supportive TFPS reading. Different exchanges may have different session times and data coverage.")
+string vix_ticker   = input.symbol("CBOE:VIX", "Market Stress (VIX)", group=grp_sources, tooltip="Choose the VIX volatility-index feed, a gauge of expected U.S. equity-market volatility. Higher VIX readings are treated as greater market stress and usually contribute toward macro headwinds for Bitcoin.")
+string dxy_ticker   = input.symbol("TVC:DXY", "USD Liquidity (DXY)", group=grp_sources, tooltip="Choose the U.S. Dollar Index feed. A stronger dollar is treated as a potential headwind for Bitcoin; a weaker dollar as potentially supportive. This relationship can change across market regimes.")
+string us10y_ticker = input.symbol("TVC:US10Y", "Opportunity Cost (US10Y)", group=grp_sources, tooltip="Choose the U.S. 10-year Treasury yield feed. Rising yields are modeled as a potential headwind because they can increase the appeal of interest-bearing assets. Source hours and data coverage vary by provider.")
+string bench_sym    = input.symbol("CRYPTO:BTCUSD", "BTC Reference Feed", group=grp_sources, tooltip="Choose the Bitcoin price feed used to evaluate historical signal/return relationships and BTC-TradFi coupling. For easier comparison, use a feed close to the Bitcoin market you watch. Different exchanges or index prices can produce different statistics.")
+
+// Priors set the initial relative weights: SPY 35%, VIX 20%, DXY 30%, US10Y 15%.
+// The reported 2020–2025 correlation screen has not been independently verified.
+// Treat these defaults as modeling assumptions. Matured observations can adapt
+// the weights within a concentration cap.
+float w0_spx    = input.float(35.0, "Prior Weight SPY (%)", group=grp_model, minval=0, maxval=100, tooltip="Starting weight for equity risk appetite (SPY). The four prior weights are normalized together, then may be adjusted using historical evidence. A weight describes this model's influence, not actual institutional buying.")
+float w0_vix    = input.float(20.0, "Prior Weight VIX (%)", group=grp_model, minval=0, maxval=100, tooltip="Starting weight for market stress (VIX). Increase it to make volatility conditions more influential before the model's evidence-based adjustments; decrease it to give the other factors more influence.")
+float w0_dxy    = input.float(30.0, "Prior Weight DXY (%)", group=grp_model, minval=0, maxval=100, tooltip="Starting weight for U.S. dollar strength (DXY). This is an initial modeling preference; the adaptive model can revise the effective weighting when enough observations are available.")
+float w0_us10y  = input.float(15.0, "Prior Weight US10Y (%)", group=grp_model, minval=0, maxval=100, tooltip="Starting weight for the U.S. 10-year Treasury yield. All four starting weights are normalized, so their relative sizes matter more than whether they add up to exactly 100%.")
+float w_max_pct = input.float(50.0, "Max Factor Weight (%)", group=grp_model, minval=25, maxval=80, tooltip="Limits how much any one market can influence the combined STATE. A lower cap spreads influence more evenly; a higher cap lets the model concentrate more heavily on one factor.")
+int pred_win    = input.int(200, "IC Lookback (pairs)", group=grp_model, minval=50, maxval=500, tooltip="Number of completed historical signal-and-later-Bitcoin-return pairs used to calculate the information coefficient (IC). A longer window usually changes more slowly; a shorter one reacts faster but may be noisier.")
+
+// Display controls affect rendering only.
+bool show_impulse      = input.bool(true, "Show impulse histogram", group=grp_visual, tooltip="Show the bars that track short-term changes in macro pressure. Positive bars suggest improving supportive momentum; negative bars suggest growing headwinds. Hiding them does not change the calculation.")
+bool show_thresholds   = input.bool(true, "Show support/headwind thresholds", group=grp_visual, tooltip="Show guide lines that separate neutral, supportive and unfavorable macro conditions. The guide lines help you read STATE and do not change any calculations.")
+bool show_turns        = input.bool(false, "Show momentum-turn diamonds", group=grp_visual, tooltip="Show diamonds when the measured direction of STATE momentum changes. These help identify turning points in the indicator itself, which may or may not precede Bitcoin price turns.")
+bool show_exhaustion   = input.bool(true, "Show extreme + turn exhaustion", group=grp_visual, tooltip="Mark an extreme macro-pressure phase followed by a confirmed turn in STATE momentum. The cross highlights a possible loss of momentum; its ability to anticipate Bitcoin reversals has not yet been validated.")
+int extreme_lookback   = input.int(100, "Composite extreme lookback", group=grp_visual, minval=50, maxval=500, tooltip="Number of previous valid, confirmed analysis-timeframe observations used for the STATE extreme reference and IMPULSE envelope. The window follows the model clock, not the chart's candle count. A flat or incomplete sample has no extreme boundary.")
+string theme           = input.string("Dark", "Dashboard Theme", group=grp_quick, options=["Dark","Light"], tooltip="Choose a dark or light color palette for the TFPS dashboard. This does not change TradingView's overall chart theme or any indicator values.")
+int thesis_wrap         = input.int(64, "Thesis line width", group=grp_visual, minval=40, maxval=90, tooltip="Control the approximate width of the dashboard's explanatory text. Lower values wrap into shorter lines and suit narrow charts; higher values use fewer lines.")
+
+// Optional logging records model observations for independent comparison.
+bool oracle = input.bool(false, "Oracle Logger", group=grp_research, tooltip="Write detailed confirmed-event diagnostics to Pine's log for research and independent verification. Leave this off for ordinary chart use. This setting does not change the macro model.")
+
+// 04 / Model-event clock
+// The model clock follows analysis-period boundaries on confirmed chart bars.
+// A pending event allows IC pairing after an asynchronous source update.
+bool is_model_bar = same_topo ? true : timeframe.change(model_tf)
+bool can_update = is_model_bar and barstate.isconfirmed
+
+// 05 / Source requests
+// Request the same tuple from each source. The [1] offsets select completed
+// bars in the requested timeframe rather than the forming source candle.
+[spx_cf, spx_tc, spx_tcc, spx_sma, spx_sq25, spx_sq50, spx_sq75, spx_iq25, spx_iq50, spx_iq75, spx_ir_raw] = request.security(
+    spx_ticker, model_tf, f_factor_bundle())
+
+[vix_cf, vix_tc, vix_tcc, vix_sma, vix_sq25, vix_sq50, vix_sq75, vix_iq25, vix_iq50, vix_iq75, vix_ir_raw] = request.security(
+    vix_ticker, model_tf, f_factor_bundle())
+
+[dxy_cf, dxy_tc, dxy_tcc, dxy_sma, dxy_sq25, dxy_sq50, dxy_sq75, dxy_iq25, dxy_iq50, dxy_iq75, dxy_ir_raw] = request.security(
+    dxy_ticker, model_tf, f_factor_bundle())
+
+[us10y_cf, us10y_tc, us10y_tcc, us10y_sma, us10y_sq25, us10y_sq50, us10y_sq75, us10y_iq25, us10y_iq50, us10y_iq75, us10y_ir_raw] = request.security(
+    us10y_ticker, model_tf, f_factor_bundle())
+
+// Detect new source observations by their own timestamps, independently of other feeds.
+bool spx_new = not na(spx_tc) and (na(spx_tc[1]) or spx_tc != spx_tc[1])
+bool vix_new = not na(vix_tc) and (na(vix_tc[1]) or vix_tc != vix_tc[1])
+bool dxy_new = not na(dxy_tc) and (na(dxy_tc[1]) or dxy_tc != dxy_tc[1])
+bool us10y_new = not na(us10y_tc) and (na(us10y_tc[1]) or us10y_tc != us10y_tc[1])
+bool any_new = spx_new or vix_new or dxy_new or us10y_new
+
+// Track the last consumed source-bar timestamp separately for each feed.
+// Each newly available return can contribute to one model-event IMPULSE.
+// An unchanged timestamp contributes no new evidence; a delayed publication
+// remains eligible at a subsequent event. STATE uses the observed levels
+// independently of these consumption watermarks.
+var int spx_impulse_seen   = na
+var int vix_impulse_seen   = na
+var int dxy_impulse_seen   = na
+var int us10y_impulse_seen = na
+
+bool spx_impulse_new   = not na(spx_tc) and (na(spx_impulse_seen) or spx_tc != spx_impulse_seen)
+bool vix_impulse_new   = not na(vix_tc) and (na(vix_impulse_seen) or vix_tc != vix_impulse_seen)
+bool dxy_impulse_new   = not na(dxy_tc) and (na(dxy_impulse_seen) or dxy_tc != dxy_impulse_seen)
+bool us10y_impulse_new = not na(us10y_tc) and (na(us10y_impulse_seen) or us10y_tc != us10y_impulse_seen)
+
+// 06 / Source STATE and IMPULSE
+// Source STATE starts with log(price / SMA20); source IMPULSE uses the
+// confirmed one-bar log return. Level and change are normalized separately.
+float spx_sr = not na(spx_cf) and not na(spx_sma) and spx_cf > 0 and spx_sma > 0 ? math.log(spx_cf / spx_sma) : 0.0
+float vix_sr = not na(vix_cf) and not na(vix_sma) and vix_cf > 0 and vix_sma > 0 ? math.log(vix_cf / vix_sma) : 0.0
+float dxy_sr = not na(dxy_cf) and not na(dxy_sma) and dxy_cf > 0 and dxy_sma > 0 ? math.log(dxy_cf / dxy_sma) : 0.0
+float us10y_sr = not na(us10y_cf) and not na(us10y_sma) and us10y_cf > 0 and us10y_sma > 0 ? math.log(us10y_cf / us10y_sma) : 0.0
+
+float spx_ir = not na(spx_ir_raw) ? spx_ir_raw : 0.0
+float vix_ir = not na(vix_ir_raw) ? vix_ir_raw : 0.0
+float dxy_ir = not na(dxy_ir_raw) ? dxy_ir_raw : 0.0
+float us10y_ir = not na(us10y_ir_raw) ? us10y_ir_raw : 0.0
+
+
+// 07 / Robust normalization
+// Normalize with rolling median and robust scale = IQR / 1.349.
+// Clip to [-3, +3] and floor the denominator for flat distributions.
+// Missing or invalid raw observations contribute neutral zero directly,
+// bypassing normalization of the placeholder. The freshness layer retains
+// the distinction between missing data and a genuine neutral observation;
+// IC history can still contain neutral placeholders.
+bool spx_state_ok = not na(spx_cf) and not na(spx_sma) and spx_cf > 0 and spx_sma > 0
+bool spx_impulse_ok = not na(spx_ir_raw)
+float spx_sz = (spx_sr - spx_sq50) / math.max((spx_sq75 - spx_sq25) / 1.349, 1e-10)
+float spx_sn = spx_state_ok ? math.max(-3.0, math.min(3.0, spx_sz)) : 0.0
+float spx_iz = (spx_ir - spx_iq50) / math.max((spx_iq75 - spx_iq25) / 1.349, 1e-10)
+float spx_in = spx_impulse_ok ? math.max(-3.0, math.min(3.0, spx_iz)) : 0.0
+
+bool vix_state_ok = not na(vix_cf) and not na(vix_sma) and vix_cf > 0 and vix_sma > 0
+bool vix_impulse_ok = not na(vix_ir_raw)
+float vix_sz = (vix_sr - vix_sq50) / math.max((vix_sq75 - vix_sq25) / 1.349, 1e-10)
+float vix_sn = vix_state_ok ? math.max(-3.0, math.min(3.0, vix_sz)) : 0.0
+float vix_iz = (vix_ir - vix_iq50) / math.max((vix_iq75 - vix_iq25) / 1.349, 1e-10)
+float vix_in = vix_impulse_ok ? math.max(-3.0, math.min(3.0, vix_iz)) : 0.0
+
+bool dxy_state_ok = not na(dxy_cf) and not na(dxy_sma) and dxy_cf > 0 and dxy_sma > 0
+bool dxy_impulse_ok = not na(dxy_ir_raw)
+float dxy_sz = (dxy_sr - dxy_sq50) / math.max((dxy_sq75 - dxy_sq25) / 1.349, 1e-10)
+float dxy_sn = dxy_state_ok ? math.max(-3.0, math.min(3.0, dxy_sz)) : 0.0
+float dxy_iz = (dxy_ir - dxy_iq50) / math.max((dxy_iq75 - dxy_iq25) / 1.349, 1e-10)
+float dxy_in = dxy_impulse_ok ? math.max(-3.0, math.min(3.0, dxy_iz)) : 0.0
+
+bool us10y_state_ok = not na(us10y_cf) and not na(us10y_sma) and us10y_cf > 0 and us10y_sma > 0
+bool us10y_impulse_ok = not na(us10y_ir_raw)
+float us10y_sz = (us10y_sr - us10y_sq50) / math.max((us10y_sq75 - us10y_sq25) / 1.349, 1e-10)
+float us10y_sn = us10y_state_ok ? math.max(-3.0, math.min(3.0, us10y_sz)) : 0.0
+float us10y_iz = (us10y_ir - us10y_iq50) / math.max((us10y_iq75 - us10y_iq25) / 1.349, 1e-10)
+float us10y_in = us10y_impulse_ok ? math.max(-3.0, math.min(3.0, us10y_iz)) : 0.0
+
+// Combine only available, previously unconsumed returns in IMPULSE.
+// Keep the ungated normalized observations for diagnostics. A measured
+// zero return remains eligible; a missing or previously consumed return
+// contributes neutral zero. Source status separately describes feed freshness.
+float spx_in_ev   = spx_impulse_ok and spx_impulse_new ? spx_in : 0.0
+float vix_in_ev   = vix_impulse_ok and vix_impulse_new ? vix_in : 0.0
+float dxy_in_ev   = dxy_impulse_ok and dxy_impulse_new ? dxy_in : 0.0
+float us10y_in_ev = us10y_impulse_ok and us10y_impulse_new ? us10y_in : 0.0
+
+
+// 08 / Source sessions and freshness
+// Evaluate freshness against each source's expected publication schedule.
+// CURRENT, EXPECTED_STALE, UNEXPECTED_STALE and NO_DATA distinguish healthy
+// feeds, scheduled inactivity and potential outages.
+string sess_CLOSED = "SESSION_CLOSED"
+string sess_PREOPEN  = "PREOPEN"
+string sess_ACTIVE   = "ACTIVE"
+string sess_POSTCLOSE = "POSTCLOSE"
+
+string data_CURRENT      = "CURRENT"
+string data_EXPECTED_STALE = "EXPECTED_STALE"
+string data_UNEXPECTED_STALE = "UNEXPECTED_STALE"
+string data_NO_DATA      = "NO_DATA"
+
+// The modeled New York holiday calendar covers 2026–2027.
+// Dates outside that range are flagged as unknown; actual venue and feed
+// hours can differ from the approximate session rules used here.
+f_hol_start_ms() =>
+    timestamp("01 Jan 2026 00:00 -0500")
+f_hol_end_ms() =>
+    timestamp("31 Dec 2027 23:59 -0500")
+// NYSE full-day holidays in 2026, using New York local dates.
+f_is_nyse_holiday_2026(int ts) =>
+    int y = year(ts, "America/New_York")
+    int mo = month(ts, "America/New_York")
+    int d = dayofmonth(ts, "America/New_York")
+    bool r = false
+    if y == 2026
+        if mo == 1 and d == 1
+            r := true  // New Year's Day
+        if mo == 1 and d == 19
+            r := true  // Martin Luther King Jr. Day
+        if mo == 2 and d == 16
+            r := true  // Washington's Birthday
+        if mo == 4 and d == 3
+            r := true  // Good Friday
+        if mo == 5 and d == 25
+            r := true  // Memorial Day
+        if mo == 6 and d == 19
+            r := true  // Juneteenth
+        if mo == 7 and d == 3
+            r := true  // Independence Day (observed)
+        if mo == 9 and d == 7
+            r := true  // Labor Day
+        if mo == 11 and d == 26
+            r := true  // Thanksgiving
+        if mo == 12 and d == 25
+            r := true  // Christmas Day
+    r
+// NYSE full-day holidays in 2027, including observed dates.
+f_is_nyse_holiday_2027(int ts) =>
+    int y = year(ts, "America/New_York")
+    int mo = month(ts, "America/New_York")
+    int d = dayofmonth(ts, "America/New_York")
+    bool r = false
+    if y == 2027
+        if mo == 1 and d == 1
+            r := true  // New Year's Day
+        if mo == 1 and d == 18
+            r := true  // Martin Luther King Jr. Day
+        if mo == 2 and d == 15
+            r := true  // Washington's Birthday
+        if mo == 3 and d == 26
+            r := true  // Good Friday
+        if mo == 5 and d == 31
+            r := true  // Memorial Day
+        if mo == 6 and d == 18
+            r := true  // Juneteenth (observed)
+        if mo == 7 and d == 5
+            r := true  // Independence Day (observed)
+        if mo == 9 and d == 6
+            r := true  // Labor Day
+        if mo == 11 and d == 25
+            r := true  // Thanksgiving
+        if mo == 12 and d == 24
+            r := true  // Christmas Day (observed)
+    r
+// The day after Thanksgiving and specified holiday eves can close early.
+// Use 13:00 New York time as the modeled equity-session boundary.
+f_is_nyse_early_close(int ts) =>
+    int y = year(ts, "America/New_York")
+    int mo = month(ts, "America/New_York")
+    int d = dayofmonth(ts, "America/New_York")
+    bool r = false
+    if y == 2026
+        if mo == 11 and d == 27
+            r := true  // Day after Thanksgiving
+        if mo == 12 and d == 24
+            r := true  // Christmas Eve
+    if y == 2027
+        if mo == 11 and d == 26
+            r := true  // Day after Thanksgiving
+    r
+f_calendar_covers(int ts) =>
+    ts >= f_hol_start_ms() and ts <= f_hol_end_ms()
+f_is_market_holiday(int ts) =>
+    f_is_nyse_holiday_2026(ts) or f_is_nyse_holiday_2027(ts)
+f_is_market_early_close(int ts) =>
+    not f_is_market_holiday(ts) and f_is_nyse_early_close(ts)
+f_market_close_min(int ts) =>
+    f_is_market_early_close(ts) ? 780 : 960
+// True for a calendar-independent known weekend (Saturday or Sunday in New York time).
+// A known weekly closure stays recognizable even when the holiday calendar
+// does not cover the timestamp.
+f_is_known_weekend(int ts) =>
+    int wk_dow = dayofweek(ts, "America/New_York")
+    wk_dow == dayofweek.saturday or wk_dow == dayofweek.sunday
+// Classify premarket, active and postmarket phases in New York local time.
+f_session_code(int ts) =>
+    int code = 0
+    int dow = dayofweek(ts, "America/New_York")
+    if dow != dayofweek.saturday and dow != dayofweek.sunday and not f_is_market_holiday(ts)
+        int hh = hour(ts, "America/New_York")
+        int mm = minute(ts, "America/New_York")
+        int lm = hh * 60 + mm
+        int cmin = f_market_close_min(ts)
+        if lm >= 240 and lm < 570
+            code := 1
+        else if lm >= 570 and lm < cmin
+            code := 2
+        else if lm >= cmin and lm < 1200
+            code := 3
+    code
+f_calendar_status_label(int ts) =>
+    string lbl = "CALENDAR_INCOMPLETE"
+    if f_calendar_covers(ts)
+        lbl := "CALENDAR_OK"
+    else if ts < f_hol_start_ms()
+        lbl := "CALENDAR_UNAVAILABLE_PAST"
+    lbl
+
+
+// Expected publication windows differ by source: SPY includes extended hours,
+// VIX uses the core session, and DXY/US10Y use broader approximations.
+// These profiles model feed availability rather than live exchange calendars.
+int  spy_preopen_start_min = 240  // 04:00 New York time
+int  spy_preopen_end_min = 570  // 09:30 New York time
+int  spy_active_start_min = 570  // 09:30 New York time
+int  spy_active_end_min = 960  // 16:00 New York time
+int  spy_postclose_start_min = 960
+int  spy_postclose_end_min = 1200  // 20:00 New York time
+bool   spy_weekend_closed = true
+bool   spy_publishes_preopen = true
+bool   spy_publishes_active = true
+bool   spy_publishes_postclose = false
+
+int  vix_active_start_min = 570
+int  vix_active_end_min = 960
+bool   vix_weekend_closed = true
+bool   vix_publishes_preopen = false
+bool   vix_publishes_active = true
+bool   vix_publishes_postclose = false
+
+int  dxy_active_start_min = 0
+int  dxy_active_end_min = 1440
+bool   dxy_weekend_closed = true
+bool   dxy_publishes_preopen = false
+bool   dxy_publishes_active = true
+bool   dxy_publishes_postclose = false
+
+int  us10y_active_start_min = 0
+int  us10y_active_end_min = 1440
+bool   us10y_weekend_closed = true
+bool   us10y_publishes_preopen = false
+bool   us10y_publishes_active = true
+bool   us10y_publishes_postclose = false
+
+// Use the historical bar close as the decision clock in history and wall time live.
+float decisionClock = na
+string decisionClockMode = "HISTORICAL_BAR_CLOSE"
+if barstate.isconfirmed and not barstate.islast
+    decisionClock := float(time_close)
+    decisionClockMode := "HISTORICAL_BAR_CLOSE"
+else if barstate.isrealtime
+    decisionClock := float(timenow)
+    decisionClockMode := "REALTIME_WALL_CLOCK"
+else
+    decisionClock := float(time_close)
+    decisionClockMode := "HISTORICAL_BAR_CLOSE"
+
+string HOLIDAY_CALENDAR_STATUS = f_calendar_status_label(int(decisionClock))
+
+
+// Classify the decision time using the calendar and each source's session profile.
+int cur_hour_spy = na
+int cur_min_spy = na
+int spy_dow = na
+if not na(decisionClock)
+    int dt_spy = int(decisionClock)
+    cur_hour_spy := hour(int(dt_spy), "America/New_York")
+    cur_min_spy := minute(int(dt_spy), "America/New_York")
+    spy_dow := dayofweek(int(dt_spy), "America/New_York")
+
+string SPY_sessionState = sess_CLOSED
+int spy_sess_code = f_session_code(int(decisionClock))
+if spy_sess_code == 1
+    SPY_sessionState := sess_PREOPEN
+else if spy_sess_code == 2
+    SPY_sessionState := sess_ACTIVE
+else if spy_sess_code == 3
+    SPY_sessionState := sess_POSTCLOSE
+
+int cur_hour_vix = na
+int cur_min_vix = na
+int vix_dow = na
+if not na(decisionClock)
+    int dt_vix = int(decisionClock)
+    cur_hour_vix := hour(int(dt_vix), "America/New_York")
+    cur_min_vix := minute(int(dt_vix), "America/New_York")
+    vix_dow := dayofweek(int(dt_vix), "America/New_York")
+
+string VIX_sessionState = sess_CLOSED
+int vix_sess_code = f_session_code(int(decisionClock))
+if vix_sess_code == 2
+    VIX_sessionState := sess_ACTIVE
+
+int cur_hour_dxy = na
+int cur_min_dxy = na
+int dxy_dow = na
+if not na(decisionClock)
+    int dt_dxy = int(decisionClock)
+    cur_hour_dxy := hour(int(dt_dxy), "America/New_York")
+    cur_min_dxy := minute(int(dt_dxy), "America/New_York")
+    dxy_dow := dayofweek(int(dt_dxy), "America/New_York")
+
+string DXY_sessionState = sess_CLOSED
+int dxy_dow2 = dayofweek(int(decisionClock), "America/New_York")
+bool dxy_holiday_closed = dxy_weekend_closed and (dxy_dow2 == dayofweek.sunday or dxy_dow2 == dayofweek.saturday)
+if not dxy_holiday_closed and not f_is_market_holiday(int(decisionClock))
+    DXY_sessionState := sess_ACTIVE
+
+int cur_hour_us10y = na
+int cur_min_us10y = na
+int us10y_dow = na
+if not na(decisionClock)
+    int dt_us10y = int(decisionClock)
+    cur_hour_us10y := hour(int(dt_us10y), "America/New_York")
+    cur_min_us10y := minute(int(dt_us10y), "America/New_York")
+    us10y_dow := dayofweek(int(dt_us10y), "America/New_York")
+
+string US10Y_sessionState = sess_CLOSED
+int us10y_dow2 = dayofweek(int(decisionClock), "America/New_York")
+bool us10y_holiday_closed = us10y_weekend_closed and (us10y_dow2 == dayofweek.sunday or us10y_dow2 == dayofweek.saturday)
+if not us10y_holiday_closed and not f_is_market_holiday(int(decisionClock))
+    int u_hh = hour(int(decisionClock), "America/New_York")
+    int u_mm = minute(int(decisionClock), "America/New_York")
+    int u_lm = u_hh * 60 + u_mm
+    if not (u_lm >= 1020 and u_lm < 1080)
+        US10Y_sessionState := sess_ACTIVE
+
+
+// Measure age from the confirmed source close; -1 flags inconsistent timestamps.
+int SPY_sourceAgeMin = 9999
+bool SPY_ageAnomaly = false
+if not na(spx_tcc) and not na(decisionClock)
+    float spy_ageMs = decisionClock - float(spx_tcc)
+    SPY_ageAnomaly := spy_ageMs < 0
+    SPY_sourceAgeMin := int(math.abs(spy_ageMs) / 60000.0)
+    if SPY_ageAnomaly
+        SPY_sourceAgeMin := -1
+
+int VIX_sourceAgeMin = 9999
+bool VIX_ageAnomaly = false
+if not na(vix_tcc) and not na(decisionClock)
+    float vix_ageMs = decisionClock - float(vix_tcc)
+    VIX_ageAnomaly := vix_ageMs < 0
+    VIX_sourceAgeMin := int(math.abs(vix_ageMs) / 60000.0)
+    if VIX_ageAnomaly
+        VIX_sourceAgeMin := -1
+
+int DXY_sourceAgeMin = 9999
+bool DXY_ageAnomaly = false
+if not na(dxy_tcc) and not na(decisionClock)
+    float dxy_ageMs = decisionClock - float(dxy_tcc)
+    DXY_ageAnomaly := dxy_ageMs < 0
+    DXY_sourceAgeMin := int(math.abs(dxy_ageMs) / 60000.0)
+    if DXY_ageAnomaly
+        DXY_sourceAgeMin := -1
+
+int US10Y_sourceAgeMin = 9999
+bool US10Y_ageAnomaly = false
+if not na(us10y_tcc) and not na(decisionClock)
+    float us10y_ageMs = decisionClock - float(us10y_tcc)
+    US10Y_ageAnomaly := us10y_ageMs < 0
+    US10Y_sourceAgeMin := int(math.abs(us10y_ageMs) / 60000.0)
+    if US10Y_ageAnomaly
+        US10Y_sourceAgeMin := -1
+
+
+// Freshness allows a delay of three model bars. This heuristic complements
+// session status; actual feed publication times may vary.
+int cadence_tolerance_min = 3 * model_tf_sec / 60
+
+int SPY_expectedNextUpdate = na
+bool SPY_expectedNextUpdateKnown = false
+int VIX_expectedNextUpdate = na
+bool VIX_expectedNextUpdateKnown = false
+int DXY_expectedNextUpdate = na
+bool DXY_expectedNextUpdateKnown = false
+int US10Y_expectedNextUpdate = na
+bool US10Y_expectedNextUpdateKnown = false
+
+bool SPY_expectedToPublishNow =
+     (SPY_sessionState == sess_PREOPEN   and spy_publishes_preopen) or
+     (SPY_sessionState == sess_ACTIVE    and spy_publishes_active) or
+     (SPY_sessionState == sess_POSTCLOSE and spy_publishes_postclose)
+
+bool VIX_expectedToPublishNow =
+     (VIX_sessionState == sess_PREOPEN   and vix_publishes_preopen) or
+     (VIX_sessionState == sess_ACTIVE    and vix_publishes_active) or
+     (VIX_sessionState == sess_POSTCLOSE and vix_publishes_postclose)
+
+bool DXY_expectedToPublishNow = DXY_sessionState == sess_ACTIVE and dxy_publishes_active
+
+bool US10Y_expectedToPublishNow = US10Y_sessionState == sess_ACTIVE and us10y_publishes_active
+
+if SPY_expectedToPublishNow and not na(spx_tcc) and not na(decisionClock)
+    int candidateNext = int(float(spx_tcc) + float(model_tf_sec) * 1000.0)
+    SPY_expectedNextUpdate := candidateNext
+    SPY_expectedNextUpdateKnown := true
+
+if VIX_expectedToPublishNow and not na(vix_tcc) and not na(decisionClock)
+    int candidateNext = int(float(vix_tcc) + float(model_tf_sec) * 1000.0)
+    VIX_expectedNextUpdate := candidateNext
+    VIX_expectedNextUpdateKnown := true
+
+if DXY_expectedToPublishNow and not na(dxy_tcc) and not na(decisionClock)
+    int candidateNext = int(float(dxy_tcc) + float(model_tf_sec) * 1000.0)
+    DXY_expectedNextUpdate := candidateNext
+    DXY_expectedNextUpdateKnown := true
+
+if US10Y_expectedToPublishNow and not na(us10y_tcc) and not na(decisionClock)
+    int candidateNext = int(float(us10y_tcc) + float(model_tf_sec) * 1000.0)
+    US10Y_expectedNextUpdate := candidateNext
+    US10Y_expectedNextUpdateKnown := true
+
+// Classify freshness in the context of expected publication, including closures.
+string SPY_dataStatus = data_NO_DATA
+if na(spx_tcc)
+    SPY_dataStatus := data_NO_DATA
+else if not SPY_expectedToPublishNow
+    SPY_dataStatus := data_EXPECTED_STALE
+else
+    int spy_age_min = SPY_sourceAgeMin >= 0 ? SPY_sourceAgeMin : 9999
+    SPY_dataStatus := spy_age_min <= cadence_tolerance_min ? data_CURRENT : data_UNEXPECTED_STALE
+
+string VIX_dataStatus = data_NO_DATA
+if na(vix_tcc)
+    VIX_dataStatus := data_NO_DATA
+else if not VIX_expectedToPublishNow
+    VIX_dataStatus := data_EXPECTED_STALE
+else
+    int vix_age_min = VIX_sourceAgeMin >= 0 ? VIX_sourceAgeMin : 9999
+    VIX_dataStatus := vix_age_min <= cadence_tolerance_min ? data_CURRENT : data_UNEXPECTED_STALE
+
+string DXY_dataStatus = data_NO_DATA
+if na(dxy_tcc)
+    DXY_dataStatus := data_NO_DATA
+else if not DXY_expectedToPublishNow
+    DXY_dataStatus := data_EXPECTED_STALE
+else
+    int dxy_age_min = DXY_sourceAgeMin >= 0 ? DXY_sourceAgeMin : 9999
+    DXY_dataStatus := dxy_age_min <= cadence_tolerance_min ? data_CURRENT : data_UNEXPECTED_STALE
+
+string US10Y_dataStatus = data_NO_DATA
+if na(us10y_tcc)
+    US10Y_dataStatus := data_NO_DATA
+else if not US10Y_expectedToPublishNow
+    US10Y_dataStatus := data_EXPECTED_STALE
+else
+    int us10y_age_min = US10Y_sourceAgeMin >= 0 ? US10Y_sourceAgeMin : 9999
+    US10Y_dataStatus := us10y_age_min <= cadence_tolerance_min ? data_CURRENT : data_UNEXPECTED_STALE
+
+// Wall-clock freshness is retained as a diagnostic alongside session-aware freshness.
+int legacy_spx_fm = not na(spx_tcc) ? int((timenow - float(spx_tcc)) / 60000.0) : 9999
+int legacy_vix_fm = not na(vix_tcc) ? int((timenow - float(vix_tcc)) / 60000.0) : 9999
+int legacy_dxy_fm = not na(dxy_tcc) ? int((timenow - float(dxy_tcc)) / 60000.0) : 9999
+int legacy_us10y_fm = not na(us10y_tcc) ? int((timenow - float(us10y_tcc)) / 60000.0) : 9999
+int legacy_bar_min = model_tf_sec / 60
+string legacy_spx_fs = "NO DATA"
+if not na(spx_tcc)
+    legacy_spx_fs := legacy_spx_fm <= legacy_bar_min * 1.5 ? "FRESH" : legacy_spx_fm <= legacy_bar_min * 3.0 ? "AGING" : "STALE"
+string legacy_vix_fs = "NO DATA"
+if not na(vix_tcc)
+    legacy_vix_fs := legacy_vix_fm <= legacy_bar_min * 1.5 ? "FRESH" : legacy_vix_fm <= legacy_bar_min * 3.0 ? "AGING" : "STALE"
+string legacy_dxy_fs = "NO DATA"
+if not na(dxy_tcc)
+    legacy_dxy_fs := legacy_dxy_fm <= legacy_bar_min * 1.5 ? "FRESH" : legacy_dxy_fm <= legacy_bar_min * 3.0 ? "AGING" : "STALE"
+string legacy_us10y_fs = "NO DATA"
+if not na(us10y_tcc)
+    legacy_us10y_fs := legacy_us10y_fm <= legacy_bar_min * 1.5 ? "FRESH" : legacy_us10y_fm <= legacy_bar_min * 3.0 ? "AGING" : "STALE"
+
+string spx_fs = legacy_spx_fs
+string vix_fs = legacy_vix_fs
+string dxy_fs = legacy_dxy_fs
+string us10y_fs = legacy_us10y_fs
+
+
+// 09 / Model-event history and IC
+// Store recent STATE and signed factor signals. Invert VIX, DXY and US10Y
+// so positive contributions consistently represent modeled BTC support.
+// These orientations are assumptions about cross-market relationships.
+var float[] arr_sig   = array.new_float(0)
+var float[] arr_cpx   = array.new_float(0)
+var float[] arr_cvx   = array.new_float(0)
+var float[] arr_cdx   = array.new_float(0)
+var float[] arr_cux   = array.new_float(0)
+
+var int modelSeq     = 0
+var int obsSeq       = 0
+var int aggPairSeq   = 0
+var int spxPairSeq   = 0
+var int vixPairSeq   = 0
+var int dxyPairSeq   = 0
+var int us10yPairSeq = 0
+
+var float[] arr_p1 = array.new_float(0)
+var float[] arr_p4 = array.new_float(0)
+var float[] arr_p8 = array.new_float(0)
+var float[] arr_px1 = array.new_float(0)
+var float[] arr_vx1 = array.new_float(0)
+var float[] arr_dx1 = array.new_float(0)
+var float[] arr_ux1 = array.new_float(0)
+
+// Compute BTC log returns across 1, 4 and 8 completed model bars.
+// Pair each return with the corresponding earlier stored signal.
+[bench_cf, bench_c2, bench_c5, bench_c9] = request.security(
+    bench_sym, model_tf, [close[1], close[2], close[5], close[9]])
+
+float ret1 = not na(bench_cf) and not na(bench_c2) and bench_c2 > 0 ? math.log(bench_cf / bench_c2) : na
+float ret4 = not na(bench_cf) and not na(bench_c5) and bench_c5 > 0 ? math.log(bench_cf / bench_c5) : na
+float ret8 = not na(bench_cf) and not na(bench_c9) and bench_c9 > 0 ? math.log(bench_cf / bench_c9) : na
+
+int N = array.size(arr_sig)
+
+bool matured_1 = not na(ret1) and N >= 2
+bool matured_4 = not na(ret4) and N >= 5
+bool matured_8 = not na(ret8) and N >= 9
+
+// Keep a model event pending until a pair can be inserted, accommodating
+// source updates that arrive after a chart-period boundary. Realtime-to-history
+// timing equivalence requires separate empirical validation.
+var bool model_event_pending = false
+
+if can_update
+    model_event_pending := true
+
+bool pair_inserted_this_bar = false
+if model_event_pending and any_new and matured_1
+    float s = array.get(arr_sig, N - 2)
+    if not na(s)
+        array.push(arr_p1, s)
+        array.push(arr_p1, ret1)
+        pair_inserted_this_bar := true
+if model_event_pending and any_new and matured_4
+    float s = array.get(arr_sig, N - 5)
+    if not na(s)
+        array.push(arr_p4, s)
+        array.push(arr_p4, ret4)
+        pair_inserted_this_bar := true
+if model_event_pending and any_new and matured_8
+    float s = array.get(arr_sig, N - 9)
+    if not na(s)
+        array.push(arr_p8, s)
+        array.push(arr_p8, ret8)
+        pair_inserted_this_bar := true
+
+if model_event_pending and spx_new and matured_1
+    float cp = array.get(arr_cpx, N - 2)
+    if not na(cp)
+        array.push(arr_px1, cp)
+        array.push(arr_px1, ret1)
+        pair_inserted_this_bar := true
+if model_event_pending and vix_new and matured_1
+    float cv = array.get(arr_cvx, N - 2)
+    if not na(cv)
+        array.push(arr_vx1, cv)
+        array.push(arr_vx1, ret1)
+        pair_inserted_this_bar := true
+if model_event_pending and dxy_new and matured_1
+    float cd = array.get(arr_cdx, N - 2)
+    if not na(cd)
+        array.push(arr_dx1, cd)
+        array.push(arr_dx1, ret1)
+        pair_inserted_this_bar := true
+if model_event_pending and us10y_new and matured_1
+    float cu = array.get(arr_cux, N - 2)
+    if not na(cu)
+        array.push(arr_ux1, cu)
+        array.push(arr_ux1, ret1)
+        pair_inserted_this_bar := true
+
+if pair_inserted_this_bar
+    model_event_pending := false
+
+// Evict complete [signal, return] pairs to preserve alignment.
+if array.size(arr_p1) > 2000
+    array.shift(arr_p1)
+    array.shift(arr_p1)
+if array.size(arr_p4) > 2000
+    array.shift(arr_p4)
+    array.shift(arr_p4)
+if array.size(arr_p8) > 2000
+    array.shift(arr_p8)
+    array.shift(arr_p8)
+if array.size(arr_px1) > 2000
+    array.shift(arr_px1)
+    array.shift(arr_px1)
+if array.size(arr_vx1) > 2000
+    array.shift(arr_vx1)
+    array.shift(arr_vx1)
+if array.size(arr_dx1) > 2000
+    array.shift(arr_dx1)
+    array.shift(arr_dx1)
+if array.size(arr_ux1) > 2000
+    array.shift(arr_ux1)
+    array.shift(arr_ux1)
+
+// Aggregate IC uses 1, 4 and 8 model bars; factor IC uses one bar.
+int n_valid1 = f_count_valid(arr_p1, pred_win)
+int n_valid4 = f_count_valid(arr_p4, pred_win)
+int n_valid8 = f_count_valid(arr_p8, pred_win)
+float ic1 = f_compute_ic(arr_p1, pred_win)
+float ic4 = f_compute_ic(arr_p4, pred_win)
+float ic8 = f_compute_ic(arr_p8, pred_win)
+
+float ic_spx = f_compute_ic(arr_px1, pred_win)
+float ic_vix = f_compute_ic(arr_vx1, pred_win)
+float ic_dxy = f_compute_ic(arr_dx1, pred_win)
+float ic_us10y = f_compute_ic(arr_ux1, pred_win)
+
+
+// 10 / BTC-TradFi coupling
+// Measure contemporaneous hourly co-movement independently of STATE,
+// IMPULSE and adaptive weights. Each factor has its own aligned sample.
+string coup_grp = "3. COUPLING & EVIDENCE"
+
+bool coupling_enabled = input.bool(true, "Coupling engine enabled", group=coup_grp,
+    tooltip="Compare confirmed hourly changes in SPY, VIX, DXY and US10Y with Bitcoin returns over matching time intervals. This describes historical co-movement. Turn it off to hide unavailable coupling results while keeping STATE and IMPULSE unchanged.")
+string coupling_tf = input.timeframe("60", "Coupling timeframe", group=coup_grp,
+    tooltip="Coupling uses an independent, verified one-hour interval. Keep 60 minutes; other selections are unavailable in this version. A chart above one hour cannot retain every hourly factor observation in the current request path.")
+int coupling_window = input.int(120, "Coupling window (valid pairs)", group=coup_grp, minval=30, maxval=500,
+    tooltip="How many recent, valid hourly return pairs to retain for each factor's correlation. More pairs can make the estimate steadier, but may reflect older market conditions. A correlation appears after at least 30 pairs.")
+bool coupling_show = input.bool(true, "Show coupling visuals", group=coup_grp,
+    tooltip="Show or hide the cross-market comparison in the dashboard. The underlying coupling calculations continue even when this section is hidden.")
+
+// At least 30 pairs are required to report rho and 60 for split-window stability.
+// Coverage and magnitude thresholds are descriptive. Coupling uses a fixed
+// hourly horizon and requires a chart timeframe of one hour or less.
+bool coup_contract_ok = timeframe.in_seconds(coupling_tf) == 3600 and chart_tf_sec <= 3600
+bool coup_runtime_enabled = coupling_enabled and coup_contract_ok
+int coup_bar_ms = 3600000  // One hour in milliseconds
+int coup_n_min_report = 30  // Minimum sample to display rho
+int coup_n_min_stable = 60  // Minimum sample for split-window stability
+float coup_stability_delta = 0.35  // Maximum accepted half-window rho difference
+float coup_cov_min = 0.25  // Minimum aggregate evidence coverage
+float coup_thresh_strong = 0.70  // Strong co-movement threshold
+float coup_thresh_moderate = 0.45  // Moderate co-movement threshold
+float coup_thresh_cov = 0.50  // Coverage floor for stronger categories
+int coup_e_cap = 120  // Maximum pair count credited per factor
+// Use fixed reference weights (35/20/30/15) for the aggregate coupling score,
+// independent of the BTC-trained adaptive weights used by STATE.
+float coup_w_spx = 0.35
+float coup_w_vix = 0.20
+float coup_w_dxy = 0.30
+float coup_w_us10y = 0.15
+
+// Request prices and actual open/close timestamps for two confirmed hourly bars.
+// Verify the return interval from time_close rather than assuming a full hour.
+// Shortened or discontinuous intervals are counted separately and excluded
+// from primary correlation, including early-close session bars.
+[b_c1, b_t1, b_c2, b_t2] = request.security(bench_sym, coupling_tf, [close[1], time[1], close[2], time[2]])
+[f_sp_c1, f_sp_t1, f_sp_c2, f_sp_t2, f_sp_tcc1, f_sp_tcc2] = request.security(spx_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
+[f_vx_c1, f_vx_t1, f_vx_c2, f_vx_t2, f_vx_tcc1, f_vx_tcc2] = request.security(vix_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
+[f_dx_c1, f_dx_t1, f_dx_c2, f_dx_t2, f_dx_tcc1, f_dx_tcc2] = request.security(dxy_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
+[f_uy_c1, f_uy_t1, f_uy_c2, f_uy_t2, f_uy_tcc1, f_uy_tcc2] = request.security(us10y_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
+
+// Read BTC 5-minute endpoints through the merged series on fine charts.
+// On larger charts, use intrabar arrays to retain the intermediate closes.
+float btc5m_close = request.security(bench_sym, "5", close)
+int   btc5m_time  = request.security(bench_sym, "5", time)
+
+// Retain up to 400 confirmed BTC 5-minute closes keyed by actual close time.
+// A missing endpoint disqualifies a pair; historical coverage is finite.
+var float[] btc_keep_close = array.new_float(0)
+var int[]   btc_keep_time  = array.new_int(0)
+var int     btc_last_push_t = na
+int BTC_KEEP_MAX = 400
+
+bool p4r3_intrabar_path = timeframe.in_seconds() > 900
+
+// Request the available 5-minute intrabars; array length depends on the feed and Pine limits.
+array<float> p4r3_lt_close = request.security_lower_tf(bench_sym, "5", close, ignore_invalid_timeframe=true)
+array<int>   p4r3_lt_time  = request.security_lower_tf(bench_sym, "5", time_close, ignore_invalid_timeframe=true)
+
+// Check recent timestamps for duplicate endpoints and enforce the cache cap.
+f_p4r3_ingest(float c, int ct) =>
+    if not na(c) and not na(ct) and c > 0
+        bool p4r3_dup = false
+        int p4r3_n_k = array.size(btc_keep_time)
+        if p4r3_n_k > 0
+            int p4r3_scan_from = math.max(0, p4r3_n_k - 30)
+            for i = p4r3_scan_from to p4r3_n_k - 1
+                if array.get(btc_keep_time, i) == ct
+                    p4r3_dup := true
+                    break
+        if not p4r3_dup
+            array.push(btc_keep_close, c)
+            array.push(btc_keep_time, ct)
+            while array.size(btc_keep_close) > BTC_KEEP_MAX
+                array.shift(btc_keep_close)
+                array.shift(btc_keep_time)
+
+// On charts up to 15 minutes, ingest only completed BTC closes from the merged series.
+if coup_runtime_enabled and not p4r3_intrabar_path
+    if not na(btc5m_time) and (na(btc_last_push_t) or btc5m_time != btc_last_push_t)
+        if not na(btc5m_close[1]) and not na(btc5m_time[1])
+            f_p4r3_ingest(btc5m_close[1], btc5m_time[1] + 300000)
+            btc_last_push_t := btc5m_time
+
+// On larger charts, ingest intrabars up to the confirmation horizon.
+// Use a conservative horizon live to exclude forming BTC bars.
+if coup_runtime_enabled and p4r3_intrabar_path
+    int p4r3_n_lt = array.size(p4r3_lt_time)
+    if p4r3_n_lt > 0
+        int p4r3_horizon = barstate.isrealtime ? btc5m_time : time_close
+        for i = 0 to p4r3_n_lt - 1
+            int   p4r3_ct = array.get(p4r3_lt_time, i)
+            float p4r3_c  = array.get(p4r3_lt_close, i)
+            if not na(p4r3_ct) and p4r3_ct <= p4r3_horizon
+                f_p4r3_ingest(p4r3_c, p4r3_ct)
+
+// Match absolute close times exactly, including source boundaries at :15 or :30.
+f_btc_close_at(int target_ms) =>
+    float result = na
+    int n_keep = array.size(btc_keep_time)
+    if n_keep > 0
+        for i = 0 to n_keep - 1
+            if array.get(btc_keep_time, i) == target_ms
+                result := array.get(btc_keep_close, i)
+                break
+    result
+
+// Compute BTC log return from the two exact positive close endpoints; omit incomplete pairs.
+f_btc_ret_over(int f_start_ms) =>
+    float cs = f_btc_close_at(f_start_ms)
+    float ce = f_btc_close_at(f_start_ms + coup_bar_ms)
+    float r = na
+    if not na(cs) and not na(ce) and cs > 0 and ce > 0
+        r := math.log(ce / cs)
+    r
+
+
+// Retain [BTC return, factor return] pairs and their interval timestamps.
+// For US10Y, use basis-point yield changes and retain log returns for comparison.
+var float[] coup_arr_sp = array.new_float(0)
+var float[] coup_arr_vx = array.new_float(0)
+var float[] coup_arr_dx = array.new_float(0)
+var float[] coup_arr_uy_log = array.new_float(0)
+var float[] coup_arr_uy_bp = array.new_float(0)
+var float[] coup_ts_sp = array.new_float(0)
+var float[] coup_ts_vx = array.new_float(0)
+var float[] coup_ts_dx = array.new_float(0)
+var float[] coup_ts_uy = array.new_float(0)
+
+// Optional pair diagnostics expose a limited set of actual return components.
+var table pair_export_tbl = na
+if barstate.islast and coupling_show and oracle
+    if na(pair_export_tbl)
+        pair_export_tbl := table.new(position.bottom_right, 4, 9, bgcolor=color.new(color.black, 20), border_width=1)
+    table.cell(pair_export_tbl, 0, 0, "PAIR EXPORT", text_color=color.white, text_size=size.small)
+    table.cell(pair_export_tbl, 1, 0, "BTCret", text_color=color.teal, text_size=size.small)
+    table.cell(pair_export_tbl, 2, 0, "FACret", text_color=color.orange, text_size=size.small)
+    table.cell(pair_export_tbl, 3, 0, "f_open", text_color=color.gray, text_size=size.small)
+    int prow = 1
+    if array.size(coup_ts_sp) > 0
+        int n_sp = array.size(coup_ts_sp)
+        for k = math.max(0, n_sp - 2) to n_sp - 1
+            if prow < 8
+                table.cell(pair_export_tbl, 0, prow, "SPY", text_color=color.yellow, text_size=size.tiny)
+                table.cell(pair_export_tbl, 1, prow, na(array.get(coup_arr_sp, 2*k)) ? "na" : str.tostring(array.get(coup_arr_sp, 2*k), "#.#####"), text_color=color.teal, text_size=size.tiny)
+                table.cell(pair_export_tbl, 2, prow, na(array.get(coup_arr_sp, 2*k+1)) ? "na" : str.tostring(array.get(coup_arr_sp, 2*k+1), "#.#####"), text_color=color.orange, text_size=size.tiny)
+                table.cell(pair_export_tbl, 3, prow, str.tostring(int(array.get(coup_ts_sp, k))), text_color=color.gray, text_size=size.tiny)
+                prow += 1
+    if array.size(coup_ts_vx) > 0
+        int n_vx = array.size(coup_ts_vx)
+        for k = math.max(0, n_vx - 2) to n_vx - 1
+            if prow < 8
+                table.cell(pair_export_tbl, 0, prow, "VIX", text_color=color.yellow, text_size=size.tiny)
+                table.cell(pair_export_tbl, 1, prow, na(array.get(coup_arr_vx, 2*k)) ? "na" : str.tostring(array.get(coup_arr_vx, 2*k), "#.#####"), text_color=color.teal, text_size=size.tiny)
+                table.cell(pair_export_tbl, 2, prow, na(array.get(coup_arr_vx, 2*k+1)) ? "na" : str.tostring(array.get(coup_arr_vx, 2*k+1), "#.#####"), text_color=color.orange, text_size=size.tiny)
+                table.cell(pair_export_tbl, 3, prow, str.tostring(int(array.get(coup_ts_vx, k))), text_color=color.gray, text_size=size.tiny)
+                prow += 1
+
+// Count rejected observations separately from valid samples; sample size qualifies rho.
+var int coup_gap_sp = 0
+var int coup_gap_vx = 0
+var int coup_gap_dx = 0
+var int coup_gap_uy = 0
+// Count intervals failing the duration or close-time contiguity checks
+// separately from other rejected pairs.
+var int coup_short_sp = 0
+var int coup_short_vx = 0
+var int coup_short_dx = 0
+var int coup_short_uy = 0
+var float coup_seen_sp = na
+var float coup_seen_vx = na
+var float coup_seen_dx = na
+var float coup_seen_uy = na
+var int coup_last_valid = na
+
+// Measure source-grid offsets for research display, independent of pair admission.
+var float coup_align_off_sp = na
+var float coup_align_off_vx = na
+var float coup_align_off_dx = na
+var float coup_align_off_uy = na
+var int   coup_align_seen_sp = 0
+var int   coup_align_seen_vx = 0
+var int   coup_align_seen_dx = 0
+var int   coup_align_seen_uy = 0
+
+// Evaluate each source on its own confirmed-bar clock; returns use exact BTC endpoints.
+bool coup_btc_ok = not na(b_t1) and not na(b_t2) and not na(b_c1) and not na(b_c2) and b_c1 > 0 and b_c2 > 0 and b_t1 - b_t2 == coup_bar_ms
+float coup_rb = coup_btc_ok ? math.log(b_c1 / b_c2) : na
+
+// SPY establishes the common pair contract: hourly opens are one hour apart,
+// the current bar spans one hour, and the previous close equals the current open.
+// With valid positive prices and BTC endpoints, both close-to-close returns
+// cover [previous source close, current source close]. Short or discontinuous
+// intervals are recorded outside the primary correlation sample.
+bool sp_new_bar = not na(f_sp_t1) and (na(coup_seen_sp) or f_sp_t1 != coup_seen_sp)
+float sp_btc_ret = not na(f_sp_t1) ? f_btc_ret_over(int(f_sp_t1)) : na
+bool sp_v2 = not na(f_sp_t1) and not na(f_sp_t2) and f_sp_t1 - f_sp_t2 == coup_bar_ms
+bool sp_v4 = not na(f_sp_c1) and not na(f_sp_c2) and f_sp_c1 > 0 and f_sp_c2 > 0
+bool sp_v5_dur = not na(f_sp_t1) and not na(f_sp_tcc1) and f_sp_tcc1 - f_sp_t1 == coup_bar_ms
+bool sp_v5_cont = not na(f_sp_t1) and not na(f_sp_tcc2) and f_sp_tcc2 == f_sp_t1
+bool sp_interval_bad = not (sp_v5_dur and sp_v5_cont)
+bool sp_pair_ok = sp_v2 and sp_v4 and sp_v5_dur and sp_v5_cont and not na(sp_btc_ret)
+if coup_runtime_enabled and sp_new_bar
+    if sp_pair_ok
+        float rf = math.log(f_sp_c1 / f_sp_c2)
+        coup_arr_sp.push(sp_btc_ret)
+        coup_arr_sp.push(rf)
+        coup_ts_sp.push(f_sp_t1)
+        while array.size(coup_arr_sp) > 2 * coupling_window
+            array.shift(coup_arr_sp)
+            array.shift(coup_arr_sp)
+            array.shift(coup_ts_sp)
+        if na(coup_last_valid) or int(f_sp_t1) > coup_last_valid
+            coup_last_valid := int(f_sp_t1)
+    else if sp_interval_bad
+        coup_short_sp += 1
+    else
+        coup_gap_sp += 1
+    coup_seen_sp := f_sp_t1
+    if not na(f_sp_t1) and not na(b_t1)
+        coup_align_off_sp := f_sp_t1 - b_t1
+        coup_align_seen_sp += 1
+
+// VIX uses the same interval and price checks on its own session grid.
+bool vx_new_bar = not na(f_vx_t1) and (na(coup_seen_vx) or f_vx_t1 != coup_seen_vx)
+float vx_btc_ret = not na(f_vx_t1) ? f_btc_ret_over(int(f_vx_t1)) : na
+bool vx_v2 = not na(f_vx_t1) and not na(f_vx_t2) and f_vx_t1 - f_vx_t2 == coup_bar_ms
+bool vx_v4 = not na(f_vx_c1) and not na(f_vx_c2) and f_vx_c1 > 0 and f_vx_c2 > 0
+bool vx_v5_dur = not na(f_vx_t1) and not na(f_vx_tcc1) and f_vx_tcc1 - f_vx_t1 == coup_bar_ms
+bool vx_v5_cont = not na(f_vx_t1) and not na(f_vx_tcc2) and f_vx_tcc2 == f_vx_t1
+bool vx_interval_bad = not (vx_v5_dur and vx_v5_cont)
+bool vx_pair_ok = vx_v2 and vx_v4 and vx_v5_dur and vx_v5_cont and not na(vx_btc_ret)
+if coup_runtime_enabled and vx_new_bar
+    if vx_pair_ok
+        float rf = math.log(f_vx_c1 / f_vx_c2)
+        coup_arr_vx.push(vx_btc_ret)
+        coup_arr_vx.push(rf)
+        coup_ts_vx.push(f_vx_t1)
+        while array.size(coup_arr_vx) > 2 * coupling_window
+            array.shift(coup_arr_vx)
+            array.shift(coup_arr_vx)
+            array.shift(coup_ts_vx)
+        if na(coup_last_valid) or int(f_vx_t1) > coup_last_valid
+            coup_last_valid := int(f_vx_t1)
+    else if vx_interval_bad
+        coup_short_vx += 1
+    else
+        coup_gap_vx += 1
+    coup_seen_vx := f_vx_t1
+    if not na(f_vx_t1) and not na(b_t1)
+        coup_align_off_vx := f_vx_t1 - b_t1
+        coup_align_seen_vx += 1
+
+// DXY uses the common interval checks, including close-time contiguity.
+bool dx_new_bar = not na(f_dx_t1) and (na(coup_seen_dx) or f_dx_t1 != coup_seen_dx)
+float dx_btc_ret = not na(f_dx_t1) ? f_btc_ret_over(int(f_dx_t1)) : na
+bool dx_v2 = not na(f_dx_t1) and not na(f_dx_t2) and f_dx_t1 - f_dx_t2 == coup_bar_ms
+bool dx_v4 = not na(f_dx_c1) and not na(f_dx_c2) and f_dx_c1 > 0 and f_dx_c2 > 0
+bool dx_v5_dur = not na(f_dx_t1) and not na(f_dx_tcc1) and f_dx_tcc1 - f_dx_t1 == coup_bar_ms
+bool dx_v5_cont = not na(f_dx_t1) and not na(f_dx_tcc2) and f_dx_tcc2 == f_dx_t1
+bool dx_interval_bad = not (dx_v5_dur and dx_v5_cont)
+bool dx_pair_ok = dx_v2 and dx_v4 and dx_v5_dur and dx_v5_cont and not na(dx_btc_ret)
+if coup_runtime_enabled and dx_new_bar
+    if dx_pair_ok
+        float rf = math.log(f_dx_c1 / f_dx_c2)
+        coup_arr_dx.push(dx_btc_ret)
+        coup_arr_dx.push(rf)
+        coup_ts_dx.push(f_dx_t1)
+        while array.size(coup_arr_dx) > 2 * coupling_window
+            array.shift(coup_arr_dx)
+            array.shift(coup_arr_dx)
+            array.shift(coup_ts_dx)
+        if na(coup_last_valid) or int(f_dx_t1) > coup_last_valid
+            coup_last_valid := int(f_dx_t1)
+    else if dx_interval_bad
+        coup_short_dx += 1
+    else
+        coup_gap_dx += 1
+    coup_seen_dx := f_dx_t1
+    if not na(f_dx_t1) and not na(b_t1)
+        coup_align_off_dx := f_dx_t1 - b_t1
+        coup_align_seen_dx += 1
+
+// US10Y uses the same interval checks. The primary return is the change in
+// yield in basis points (percentage-point change × 100); log yield return
+// is retained as a separate diagnostic.
+bool uy_new_bar = not na(f_uy_t1) and (na(coup_seen_uy) or f_uy_t1 != coup_seen_uy)
+float uy_btc_ret = not na(f_uy_t1) ? f_btc_ret_over(int(f_uy_t1)) : na
+bool uy_v2 = not na(f_uy_t1) and not na(f_uy_t2) and f_uy_t1 - f_uy_t2 == coup_bar_ms
+bool uy_v4 = not na(f_uy_c1) and not na(f_uy_c2) and f_uy_c1 > 0 and f_uy_c2 > 0
+bool uy_v5_dur = not na(f_uy_t1) and not na(f_uy_tcc1) and f_uy_tcc1 - f_uy_t1 == coup_bar_ms
+bool uy_v5_cont = not na(f_uy_t1) and not na(f_uy_tcc2) and f_uy_tcc2 == f_uy_t1
+bool uy_interval_bad = not (uy_v5_dur and uy_v5_cont)
+bool uy_pair_ok = uy_v2 and uy_v4 and uy_v5_dur and uy_v5_cont and not na(uy_btc_ret)
+if coup_runtime_enabled and uy_new_bar
+    if uy_pair_ok
+        float rf_log = math.log(f_uy_c1 / f_uy_c2)
+        float rf_bp = (f_uy_c1 - f_uy_c2) * 100.0
+        coup_arr_uy_log.push(uy_btc_ret)
+        coup_arr_uy_log.push(rf_log)
+        coup_arr_uy_bp.push(uy_btc_ret)
+        coup_arr_uy_bp.push(rf_bp)
+        coup_ts_uy.push(f_uy_t1)
+        while array.size(coup_arr_uy_log) > 2 * coupling_window
+            array.shift(coup_arr_uy_log)
+            array.shift(coup_arr_uy_log)
+            array.shift(coup_ts_uy)
+        while array.size(coup_arr_uy_bp) > 2 * coupling_window
+            array.shift(coup_arr_uy_bp)
+            array.shift(coup_arr_uy_bp)
+        if na(coup_last_valid) or int(f_uy_t1) > coup_last_valid
+            coup_last_valid := int(f_uy_t1)
+    else if uy_interval_bad
+        coup_short_uy += 1
+    else
+        coup_gap_uy += 1
+    coup_seen_uy := f_uy_t1
+    if not na(f_uy_t1) and not na(b_t1)
+        coup_align_off_uy := f_uy_t1 - b_t1
+        coup_align_seen_uy += 1
+
+// Estimate Pearson rho on recent ordered pairs; require nonzero variance in both series.
+f_coup_pearson(float[] pairs, int max_pairs) =>
+    int n = array.size(pairs)
+    int total_pairs = n / 2
+    int lim = math.min(total_pairs, max_pairs)
+    float result = na
+    if lim >= 2
+        int start_pair = total_pairs - lim
+        float sum_b = 0.0
+        float sum_f = 0.0
+        float sum_bb = 0.0
+        float sum_ff = 0.0
+        float sum_bf = 0.0
+        int cnt = 0
+        for i = start_pair to total_pairs - 1
+            float rb = array.get(pairs, 2 * i)
+            float rf = array.get(pairs, 2 * i + 1)
+            if not na(rb) and not na(rf)
+                sum_b += rb
+                sum_f += rf
+                sum_bb += rb * rb
+                sum_ff += rf * rf
+                sum_bf += rb * rf
+                cnt += 1
+        if cnt >= 2
+            float mb = sum_b / cnt
+            float mf = sum_f / cnt
+            float cov = sum_bf / cnt - mb * mf
+            float vb = sum_bb / cnt - mb * mb
+            float vf = sum_ff / cnt - mf * mf
+            if vb > 1e-10 and vf > 1e-10
+                result := cov / math.sqrt(vb * vf)
+    result
+
+// Compare rho in the two halves of the sample. Stability requires agreement
+// in sign and a difference within the chosen tolerance; this is a heuristic,
+// not a statistical confidence interval.
+f_coup_stable(float[] pairs, int max_pairs) =>
+    int n = array.size(pairs) / 2
+    bool stable = false
+    string status = "INSUFFICIENT"
+    float r1 = na
+    float r2 = na
+    if n >= coup_n_min_stable
+        int half = n / 2
+        float[] first_half = array.new_float(0)
+        float[] second_half = array.new_float(0)
+        for i = 0 to half - 1
+            first_half.push(array.get(pairs, 2 * i))
+            first_half.push(array.get(pairs, 2 * i + 1))
+        for i = half to n - 1
+            second_half.push(array.get(pairs, 2 * i))
+            second_half.push(array.get(pairs, 2 * i + 1))
+        r1 := f_coup_pearson(first_half, half)
+        r2 := f_coup_pearson(second_half, n - half)
+        if not na(r1) and not na(r2)
+            int s1 = r1 > 0 ? 1 : r1 < 0 ? -1 : 0
+            int s2 = r2 > 0 ? 1 : r2 < 0 ? -1 : 0
+            if s1 == s2 and math.abs(r1 - r2) <= coup_stability_delta
+                stable := true
+                status := "STABLE"
+            else
+                status := "UNSTABLE"
+        else
+            status := "UNSTABLE"
+    [stable, status, r1, r2]
+
+// Report rho only when its minimum sample size is met.
+[f_sp_stable, f_sp_status, f_sp_r1, f_sp_r2] = f_coup_stable(coup_arr_sp, coupling_window)
+[f_vx_stable, f_vx_status, f_vx_r1, f_vx_r2] = f_coup_stable(coup_arr_vx, coupling_window)
+[f_dx_stable, f_dx_status, f_dx_r1, f_dx_r2] = f_coup_stable(coup_arr_dx, coupling_window)
+[f_uy_stable, f_uy_status, f_uy_r1, f_uy_r2] = f_coup_stable(coup_arr_uy_bp, coupling_window)
+
+float coup_sp_rho_raw = f_coup_pearson(coup_arr_sp, coupling_window)
+float coup_vx_rho_raw = f_coup_pearson(coup_arr_vx, coupling_window)
+float coup_dx_rho_raw = f_coup_pearson(coup_arr_dx, coupling_window)
+float coup_uy_rho_raw = f_coup_pearson(coup_arr_uy_bp, coupling_window)  // Primary yield-change comparison (basis points)
+float coup_uy_rho_log = f_coup_pearson(coup_arr_uy_log, coupling_window)  // Alternative yield log-return diagnostic
+
+int coup_sp_n = array.size(coup_arr_sp) / 2
+int coup_vx_n = array.size(coup_arr_vx) / 2
+int coup_dx_n = array.size(coup_arr_dx) / 2
+int coup_uy_n = array.size(coup_arr_uy_bp) / 2
+
+float coup_spx_rho = coup_sp_n >= coup_n_min_report ? coup_sp_rho_raw : na
+float coup_vix_rho = coup_vx_n >= coup_n_min_report ? coup_vx_rho_raw : na
+float coup_dxy_rho = coup_dx_n >= coup_n_min_report ? coup_dx_rho_raw : na
+float coup_us10y_rho = coup_uy_n >= coup_n_min_report ? coup_uy_rho_raw : na
+
+int coup_spx_sign = coup_sp_n >= coup_n_min_report and not na(coup_sp_rho_raw) ? (coup_sp_rho_raw > 0 ? 1 : coup_sp_rho_raw < 0 ? -1 : 0) : na
+int coup_vix_sign = coup_vx_n >= coup_n_min_report and not na(coup_vx_rho_raw) ? (coup_vx_rho_raw > 0 ? 1 : coup_vx_rho_raw < 0 ? -1 : 0) : na
+int coup_dxy_sign = coup_dx_n >= coup_n_min_report and not na(coup_dx_rho_raw) ? (coup_dx_rho_raw > 0 ? 1 : coup_dx_rho_raw < 0 ? -1 : 0) : na
+int coup_us10y_sign = coup_uy_n >= coup_n_min_report and not na(coup_uy_rho_raw) ? (coup_uy_rho_raw > 0 ? 1 : coup_uy_rho_raw < 0 ? -1 : 0) : na
+
+bool coup_spx_stable = f_sp_stable
+bool coup_vix_stable = f_vx_stable
+bool coup_dxy_stable = f_dx_stable
+bool coup_us10y_stable = f_uy_stable
+
+int coup_sp_win_start = array.size(coup_ts_sp) > 0 ? int(array.get(coup_ts_sp, 0)) : na
+int coup_sp_win_end = array.size(coup_ts_sp) > 0 ? int(array.get(coup_ts_sp, array.size(coup_ts_sp) - 1)) : na
+int coup_vx_win_start = array.size(coup_ts_vx) > 0 ? int(array.get(coup_ts_vx, 0)) : na
+int coup_vx_win_end = array.size(coup_ts_vx) > 0 ? int(array.get(coup_ts_vx, array.size(coup_ts_vx) - 1)) : na
+int coup_dx_win_start = array.size(coup_ts_dx) > 0 ? int(array.get(coup_ts_dx, 0)) : na
+int coup_dx_win_end = array.size(coup_ts_dx) > 0 ? int(array.get(coup_ts_dx, array.size(coup_ts_dx) - 1)) : na
+int coup_uy_win_start = array.size(coup_ts_uy) > 0 ? int(array.get(coup_ts_uy, 0)) : na
+int coup_uy_win_end = array.size(coup_ts_uy) > 0 ? int(array.get(coup_ts_uy, array.size(coup_ts_uy) - 1)) : na
+
+string coup_us10y_primary = "BP"
+
+// Combine factor correlations with pair-count-adjusted fixed weights.
+// A_mag summarizes absolute association; A_signed preserves direction.
+// Coverage describes how full the pair windows are, rather than feed uptime.
+float coup_e_sp = math.min(coup_sp_n, coup_e_cap) / float(coup_e_cap)
+float coup_e_vx = math.min(coup_vx_n, coup_e_cap) / float(coup_e_cap)
+float coup_e_dx = math.min(coup_dx_n, coup_e_cap) / float(coup_e_cap)
+float coup_e_uy = math.min(coup_uy_n, coup_e_cap) / float(coup_e_cap)
+
+float coup_den = 0.0
+float coup_num_mag = 0.0
+float coup_num_signed = 0.0
+if not na(coup_sp_rho_raw)
+    coup_den += coup_w_spx * coup_e_sp
+    coup_num_mag += coup_w_spx * coup_e_sp * math.abs(coup_sp_rho_raw)
+    coup_num_signed += coup_w_spx * coup_e_sp * coup_sp_rho_raw
+if not na(coup_vx_rho_raw)
+    coup_den += coup_w_vix * coup_e_vx
+    coup_num_mag += coup_w_vix * coup_e_vx * math.abs(coup_vx_rho_raw)
+    coup_num_signed += coup_w_vix * coup_e_vx * coup_vx_rho_raw
+if not na(coup_dx_rho_raw)
+    coup_den += coup_w_dxy * coup_e_dx
+    coup_num_mag += coup_w_dxy * coup_e_dx * math.abs(coup_dx_rho_raw)
+    coup_num_signed += coup_w_dxy * coup_e_dx * coup_dx_rho_raw
+if not na(coup_uy_rho_raw)
+    coup_den += coup_w_us10y * coup_e_uy
+    coup_num_mag += coup_w_us10y * coup_e_uy * math.abs(coup_uy_rho_raw)
+    coup_num_signed += coup_w_us10y * coup_e_uy * coup_uy_rho_raw
+
+float coup_A_mag = coup_den > 0 ? coup_num_mag / coup_den : na
+float coup_A_signed = coup_den > 0 ? coup_num_signed / coup_den : na
+float coup_cov = (coup_w_spx * coup_e_sp + coup_w_vix * coup_e_vx + coup_w_dxy * coup_e_dx + coup_w_us10y * coup_e_uy) / (coup_w_spx + coup_w_vix + coup_w_dxy + coup_w_us10y)
+
+// Count mixed signs across reportable factor correlations as heterogeneous co-movement.
+bool sp_rep = coup_sp_n >= coup_n_min_report and not na(coup_sp_rho_raw)
+bool vx_rep = coup_vx_n >= coup_n_min_report and not na(coup_vx_rho_raw)
+bool dx_rep = coup_dx_n >= coup_n_min_report and not na(coup_dx_rho_raw)
+bool uy_rep = coup_uy_n >= coup_n_min_report and not na(coup_uy_rho_raw)
+int sp_sg = sp_rep ? (coup_sp_rho_raw > 0 ? 1 : -1) : 0
+int vx_sg = vx_rep ? (coup_vx_rho_raw > 0 ? 1 : -1) : 0
+int dx_sg = dx_rep ? (coup_dx_rho_raw > 0 ? 1 : -1) : 0
+int uy_sg = uy_rep ? (coup_uy_rho_raw > 0 ? 1 : -1) : 0
+int coup_K_conflicts = 0
+if sp_rep and vx_rep and sp_sg * vx_sg < 0
+    coup_K_conflicts += 1
+if sp_rep and dx_rep and sp_sg * dx_sg < 0
+    coup_K_conflicts += 1
+if sp_rep and uy_rep and sp_sg * uy_sg < 0
+    coup_K_conflicts += 1
+if vx_rep and dx_rep and vx_sg * dx_sg < 0
+    coup_K_conflicts += 1
+if vx_rep and uy_rep and vx_sg * uy_sg < 0
+    coup_K_conflicts += 1
+if dx_rep and uy_rep and dx_sg * uy_sg < 0
+    coup_K_conflicts += 1
+
+// Summarize magnitude, coverage, sign conflicts and freshness; distinguish weak from unavailable evidence.
+int coup_decision_ms = int(barstate.isrealtime ? timenow : time_close)
+bool coup_fresh_pair = not na(coup_last_valid) and coup_decision_ms - coup_last_valid <= 2 * coup_bar_ms
+bool coup_all_expected_stale = SPY_dataStatus == "EXPECTED_STALE" and VIX_dataStatus == "EXPECTED_STALE" and DXY_dataStatus == "EXPECTED_STALE" and US10Y_dataStatus == "EXPECTED_STALE"
+int coup_n_reported = (sp_rep ? 1 : 0) + (vx_rep ? 1 : 0) + (dx_rep ? 1 : 0) + (uy_rep ? 1 : 0)
+int coup_n_stable = (coup_spx_stable ? 1 : 0) + (coup_vix_stable ? 1 : 0) + (coup_dxy_stable ? 1 : 0) + (coup_us10y_stable ? 1 : 0)
+
+string coup_header_state = not coupling_enabled ? "DISABLED" : not coup_contract_ok ? "UNAVAILABLE · 1h / chart ≤1h required" : "INSUFFICIENT EVIDENCE"
+if coup_runtime_enabled
+    if coup_n_reported >= 2 and not na(coup_cov) and coup_cov >= coup_cov_min
+        if coup_all_expected_stale and not coup_fresh_pair
+            coup_header_state := "MARKETS INACTIVE / LAST VERIFIED"
+        else if coup_n_reported < 4
+            coup_header_state := "PARTIAL EVIDENCE"
+        else if coup_K_conflicts >= 1
+            coup_header_state := "MIXED RELATIONSHIPS"
+        else if not na(coup_A_mag) and coup_A_mag >= coup_thresh_strong and coup_cov >= coup_thresh_cov and coup_n_stable >= 2
+            coup_header_state := "STRONGLY COUPLED"
+        else if not na(coup_A_mag) and coup_A_mag >= coup_thresh_moderate and coup_cov >= coup_thresh_cov
+            coup_header_state := "MODERATELY COUPLED"
+        else if not na(coup_A_mag)
+            coup_header_state := "WEAKLY COUPLED"
+
+string coup_leadership = "LEADERSHIP UNDETERMINED"
+// Contemporaneous correlation estimates co-movement; leadership remains undetermined.
+
+// Report feed health and rejected intervals independently of correlation.
+string coup_dq_sp = SPY_dataStatus + " gaps=" + str.tostring(coup_gap_sp) + " short=" + str.tostring(coup_short_sp) + " cov=" + str.tostring(coup_e_sp, "0.00")
+string coup_dq_vx = VIX_dataStatus + " gaps=" + str.tostring(coup_gap_vx) + " short=" + str.tostring(coup_short_vx) + " cov=" + str.tostring(coup_e_vx, "0.00")
+string coup_dq_dx = DXY_dataStatus + " gaps=" + str.tostring(coup_gap_dx) + " short=" + str.tostring(coup_short_dx) + " cov=" + str.tostring(coup_e_dx, "0.00")
+string coup_dq_uy = US10Y_dataStatus + " gaps=" + str.tostring(coup_gap_uy) + " short=" + str.tostring(coup_short_uy) + " cov=" + str.tostring(coup_e_uy, "0.00")
+string coup_dataquality = "SPY:" + coup_dq_sp + " | VIX:" + coup_dq_vx + " | DXY:" + coup_dq_dx + " | US10Y:" + coup_dq_uy
+
+// 11 / Explaining a change in STATE
+// Write STATE as S = tanh(0.5 * W), where W = sum(w_i * x_i).
+// The derivative at the midpoint of W allocates the change to factor and
+// weight movement; curvature and the residual complete the identity.
+// Require agreement with observed ΔSTATE to within 1e-6 before explaining
+// the event. This is a decomposition of the score, not causal order flow.
+f_coup_tanh(float x) =>
+    float clamped = math.max(-50.0, math.min(50.0, x))
+    float e2x = math.exp(2.0 * clamped)
+    (e2x - 1.0) / (e2x + 1.0)
+
+f_explain_state_change(
+     float sn_spx_p, float sn_spx_t, float w_spx_p, float w_spx_t,
+     float sn_vix_p, float sn_vix_t, float w_vix_p, float w_vix_t,
+     float sn_dx_p,  float sn_dx_t,  float w_dx_p,  float w_dx_t,
+     float sn_uy_p,  float sn_uy_t,  float w_uy_p,  float w_uy_t,
+     float state_prev, float state_t) =>
+    float W_prev = w_spx_p * sn_spx_p + w_vix_p * sn_vix_p + w_dx_p * sn_dx_p + w_uy_p * sn_uy_p
+    float W_t = w_spx_t * sn_spx_t + w_vix_t * sn_vix_t + w_dx_t * sn_dx_t + w_uy_t * sn_uy_t
+    float S_prev = f_coup_tanh(0.5 * W_prev)
+    float S_t = f_coup_tanh(0.5 * W_t)
+    float dS = S_t - S_prev
+    float dW = W_t - W_prev
+    float W_bar = 0.5 * (W_prev + W_t)
+    float ex = math.exp(0.5 * W_bar)
+    float em = math.exp(-0.5 * W_bar)
+    float sech2 = 4.0 / ((ex + em) * (ex + em))
+    float g = 0.5 * sech2
+    float dF = 0.5 * (w_spx_p + w_spx_t) * (sn_spx_t - sn_spx_p) * g + 0.5 * (w_vix_p + w_vix_t) * (sn_vix_t - sn_vix_p) * g + 0.5 * (w_dx_p + w_dx_t) * (sn_dx_t - sn_dx_p) * g + 0.5 * (w_uy_p + w_uy_t) * (sn_uy_t - sn_uy_p) * g
+    float dWt = (w_spx_t - w_spx_p) * 0.5 * (sn_spx_p + sn_spx_t) * g + (w_vix_t - w_vix_p) * 0.5 * (sn_vix_p + sn_vix_t) * g + (w_dx_t - w_dx_p) * 0.5 * (sn_dx_p + sn_dx_t) * g + (w_uy_t - w_uy_p) * 0.5 * (sn_uy_p + sn_uy_t) * g
+    float dNL = dS - g * dW
+    float dI = dS - dF - dWt - dNL
+    float d_state = state_t - state_prev
+    float resid = math.abs(dF + dWt + dI + dNL - d_state)
+    bool ok = resid <= 1e-6 and math.abs(d_state - dS) <= 1e-6
+    [dF, dWt, dI, dNL, d_state, resid, ok]
+
+// Initialize the explanation with unavailable inputs; replace it with confirmed event snapshots.
+[_cx_dF, _cx_dW, _cx_dI, _cx_dNL, _cx_dS, _cx_resid, _cx_ok] = f_explain_state_change(
+     na, na, na, na,
+     na, na, na, na,
+     na, na, na, na,
+     na, na, na, na,
+     na, na)
+bool coup_explain_ok = _cx_ok
+
+int coup_spx_n = coup_sp_n
+int coup_vix_n = coup_vx_n
+int coup_dxy_n = coup_dx_n
+int coup_us10y_n = coup_uy_n
+
+float coup_us10y_rho_logreturn = coup_uy_n >= coup_n_min_report ? coup_uy_rho_log : na
+
+// Classify offsets near an hour multiple or a half-hour boundary.
+// This describes source clocks only; actual pairs require exact timestamps.
+f_grid_class(float off) =>
+    string s = "UNMEASURED"
+    if not na(off)
+        int m = int(math.floor(math.abs(off) % coup_bar_ms))
+        int half = int(coup_bar_ms / 2)
+        if m <= 300000 or m >= int(coup_bar_ms) - 300000
+            s := "GRID_ALIGNED"
+        else if m >= half - 300000 and m <= half + 300000
+            s := "SESSION_OFFSET"
+        else
+            s := "GRID_OFFSET"
+    s
+
+string coup_grid_sp = f_grid_class(coup_align_off_sp)
+string coup_grid_vx = f_grid_class(coup_align_off_vx)
+string coup_grid_dx = f_grid_class(coup_align_off_dx)
+string coup_grid_uy = f_grid_class(coup_align_off_uy)
+string coup_off_min_sp = na(coup_align_off_sp) ? "—" : str.tostring(int(coup_align_off_sp / 60000)) + "m"
+string coup_off_min_vx = na(coup_align_off_vx) ? "—" : str.tostring(int(coup_align_off_vx / 60000)) + "m"
+string coup_off_min_dx = na(coup_align_off_dx) ? "—" : str.tostring(int(coup_align_off_dx / 60000)) + "m"
+string coup_off_min_uy = na(coup_align_off_uy) ? "—" : str.tostring(int(coup_align_off_uy / 60000)) + "m"
+
+// 12 / Adaptive model weights
+// Positive IC favors its oriented factor as sample evidence accumulates.
+// Shrink evidence weights toward priors, then normalize and cap concentration.
+
+float wd_spx = na(ic_spx) ? 0.0 : math.max(0.0, ic_spx)
+float wd_vix = na(ic_vix) ? 0.0 : math.max(0.0, ic_vix)
+float wd_dxy = na(ic_dxy) ? 0.0 : math.max(0.0, ic_dxy)
+float wd_us10y = na(ic_us10y) ? 0.0 : math.max(0.0, ic_us10y)
+// Use the smallest matured sample count to gauge adaptation evidence.
+// Keep adaptation inactive below 50 pairs; cap the blending coefficient at 0.8.
+
+int eff_n = math.min(n_valid1, math.min(f_count_valid(arr_px1, pred_win), math.min(f_count_valid(arr_vx1, pred_win), math.min(f_count_valid(arr_dx1, pred_win), f_count_valid(arr_ux1, pred_win)))))
+
+float lambda = 0.0
+if eff_n >= 50
+    float ic_avg = (wd_spx + wd_vix + wd_dxy + wd_us10y) / 4.0
+    float log_factor = math.log(float(eff_n) / 20.0) / math.log(10.0)
+    float ic_factor = ic_avg * 2.0 < 1.0 ? ic_avg * 2.0 : 1.0
+    lambda := math.min(0.8, log_factor * ic_factor)
+
+// Normalize user priors; all-zero inputs fall back to equal weights.
+float w0_sum = w0_spx + w0_vix + w0_dxy + w0_us10y
+float ws_pri = na
+float wv_pri = na
+float wd_pri = na
+float wu_pri = na
+bool priorFallback = false
+if w0_sum > 1e-10
+    ws_pri := w0_spx / w0_sum
+    wv_pri := w0_vix / w0_sum
+    wd_pri := w0_dxy / w0_sum
+    wu_pri := w0_us10y / w0_sum
+else
+    ws_pri := 0.25
+    wv_pri := 0.25
+    wd_pri := 0.25
+    wu_pri := 0.25
+    priorFallback := true
+
+// Blend prior and evidence weights; enforce the cap by redistributing excess weight.
+float wfs = (1.0 - lambda) * ws_pri + lambda * wd_spx
+float wfv = (1.0 - lambda) * wv_pri + lambda * wd_vix
+float wfd = (1.0 - lambda) * wd_pri + lambda * wd_dxy
+float wfu = (1.0 - lambda) * wu_pri + lambda * wd_us10y
+
+float wsum = wfs + wfv + wfd + wfu
+if wsum > 0
+    wfs /= wsum
+    wfv /= wsum
+    wfd /= wsum
+    wfu /= wsum
+
+float cap = w_max_pct / 100.0
+for _pass = 1 to 5
+    bool any_capped = false
+    float sc = 0.0
+    float su = 0.0
+    if wfs > cap
+        wfs := cap
+        sc += cap
+        any_capped := true
+    else
+        su += wfs
+    if wfv > cap
+        wfv := cap
+        sc += cap
+        any_capped := true
+    else
+        su += wfv
+    if wfd > cap
+        wfd := cap
+        sc += cap
+        any_capped := true
+    else
+        su += wfd
+    if wfu > cap
+        wfu := cap
+        sc += cap
+        any_capped := true
+    else
+        su += wfu
+    if su <= 0
+        break
+    float f = (1.0 - sc) / su
+    if wfs <= cap
+        wfs *= f
+    if wfv <= cap
+        wfv *= f
+    if wfd <= cap
+        wfd *= f
+    if wfu <= cap
+        wfu *= f
+    if not any_capped
+        break
+
+bool weights_nonnegative = wfs >= 0 and wfv >= 0 and wfd >= 0 and wfu >= 0
+bool weights_under_cap = wfs <= cap + 1e-7 and wfv <= cap + 1e-7 and wfd <= cap + 1e-7 and wfu <= cap + 1e-7
+bool weights_sum_ok = math.abs(wfs + wfv + wfd + wfu - 1.0) <= 1e-6
+bool weights_ok = weights_nonnegative and weights_under_cap and weights_sum_ok
+
+// 13 / TFPS core scores
+// Positive equity strength and negative stress, dollar and yield contributions
+// define the supportive orientation. Weighted sums pass through tanh(0.5 * W)
+// to keep STATE and IMPULSE within [-1, +1].
+float contrib_spx = wfs * spx_sn
+float contrib_vix = wfv * (-vix_sn)
+float contrib_dxy = wfd * (-dxy_sn)
+float contrib_us10y = wfu * (-us10y_sn)
+
+float weighted_state = contrib_spx + contrib_vix + contrib_dxy + contrib_us10y
+// Mix only the event-gated return contributions in IMPULSE.
+float weighted_impulse = wfs * spx_in_ev + wfv * (-vix_in_ev) + wfd * (-dxy_in_ev) + wfu * (-us10y_in_ev)
+
+float tfps_state = f_tanh(weighted_state * 0.5)
+float tfps_impulse = f_tanh(weighted_impulse * 0.5)
+
+// Commit each new source timestamp after evaluating its contribution.
+// Even a newly encountered bar with an unavailable return is marked consumed.
+// This ordering lets the current event read the previous watermark state.
+if can_update
+    if spx_impulse_new
+        spx_impulse_seen := spx_tc
+    if vix_impulse_new
+        vix_impulse_seen := vix_tc
+    if dxy_impulse_new
+        dxy_impulse_seen := dxy_tc
+    if us10y_impulse_new
+        us10y_impulse_seen := us10y_tc
+
+// Store model-event observations for later IC pairing.
+if can_update
+    array.push(arr_sig, tfps_state)
+    array.push(arr_cpx, spx_sn)
+    array.push(arr_cvx, -vix_sn)
+    array.push(arr_cdx, -dxy_sn)
+    array.push(arr_cux, -us10y_sn)
+    if array.size(arr_sig) > 500
+        array.shift(arr_sig)
+        array.shift(arr_cpx)
+        array.shift(arr_cvx)
+        array.shift(arr_cdx)
+        array.shift(arr_cux)
+
+
+// 14 / Event-level WHY explanation
+// Preserve prior factor, weight and STATE snapshots until both the change
+// decomposition and driver ranking are complete.
+var float expl_sn_spx_p = na
+var float expl_w_spx_p  = na
+var float expl_sn_vix_p = na
+var float expl_w_vix_p  = na
+var float expl_sn_dx_p  = na
+var float expl_w_dx_p   = na
+var float expl_sn_uy_p  = na
+var float expl_w_uy_p   = na
+var float expl_state_p  = na
+
+var float expl_d_factors     = na
+var float expl_d_weights     = na
+var float expl_d_interaction = na
+var float expl_d_nonlinear   = na
+var float expl_dstate        = na
+var float expl_resid         = na
+var int   expl_event_ms      = na
+var bool  expl_ok     = false
+var bool  expl_prev_ready = false
+var string expl_top1_name  = na
+var float  expl_top1_value = na
+var string expl_top2_name  = na
+var float  expl_top2_value = na
+
+// Use signed previous/current snapshots; an initial event has no prior explanation.
+if can_update
+    bool _had_prev = not na(expl_state_p)
+    [_g_dF, _g_dW, _g_dI, _g_dNL, _g_dS, _g_resid, _g_ok] = f_explain_state_change(
+        expl_sn_spx_p, spx_sn,     expl_w_spx_p, wfs,
+        expl_sn_vix_p, -vix_sn,    expl_w_vix_p, wfv,
+        expl_sn_dx_p,  -dxy_sn,    expl_w_dx_p,  wfd,
+        expl_sn_uy_p,  -us10y_sn,  expl_w_uy_p,  wfu,
+        expl_state_p, tfps_state)
+
+    expl_d_factors     := _g_dF
+    expl_d_weights     := _g_dW
+    expl_d_interaction := _g_dI
+    expl_d_nonlinear   := _g_dNL
+    expl_dstate        := _g_dS
+    expl_resid         := _g_resid
+    expl_ok            := _g_ok
+    expl_prev_ready    := _had_prev
+    expl_event_ms      := time_close
+
+    // Rank source and weight contributions by absolute change in STATE units.
+    float _g_wprev = expl_w_spx_p * expl_sn_spx_p + expl_w_vix_p * expl_sn_vix_p + expl_w_dx_p * expl_sn_dx_p + expl_w_uy_p * expl_sn_uy_p
+    float _g_wcur  = wfs * spx_sn + wfv * (-vix_sn) + wfd * (-dxy_sn) + wfu * (-us10y_sn)
+    float _g_wbar  = 0.5 * (_g_wprev + _g_wcur)
+    float _g_ex    = math.exp(0.5 * _g_wbar)
+    float _g_em    = math.exp(-0.5 * _g_wbar)
+    float _g_sech2 = 4.0 / ((_g_ex + _g_em) * (_g_ex + _g_em))
+    float _g_gain  = 0.5 * _g_sech2
+    float _k_spx_v = 0.5 * (expl_w_spx_p + wfs) * (spx_sn - expl_sn_spx_p) * _g_gain
+    float _k_spx_w = (wfs - expl_w_spx_p) * 0.5 * (expl_sn_spx_p + spx_sn) * _g_gain
+    float _k_vix_v = 0.5 * (expl_w_vix_p + wfv) * ((-vix_sn) - expl_sn_vix_p) * _g_gain
+    float _k_vix_w = (wfv - expl_w_vix_p) * 0.5 * (expl_sn_vix_p + (-vix_sn)) * _g_gain
+    float _k_dx_v  = 0.5 * (expl_w_dx_p + wfd) * ((-dxy_sn) - expl_sn_dx_p) * _g_gain
+    float _k_dx_w  = (wfd - expl_w_dx_p) * 0.5 * (expl_sn_dx_p + (-dxy_sn)) * _g_gain
+    float _k_uy_v  = 0.5 * (expl_w_uy_p + wfu) * ((-us10y_sn) - expl_sn_uy_p) * _g_gain
+    float _k_uy_w  = (wfu - expl_w_uy_p) * 0.5 * (expl_sn_uy_p + (-us10y_sn)) * _g_gain
+    float _c_spx = _k_spx_v + _k_spx_w
+    float _c_vix = _k_vix_v + _k_vix_w
+    float _c_dx  = _k_dx_v  + _k_dx_w
+    float _c_uy  = _k_uy_v  + _k_uy_w
+    float _c_nl  = _g_dNL
+    float _c_int = _g_dI
+
+    // Suppress negligible terms in the ranking text; retain full numerical precision.
+    float _floor = 0.001
+    string _n1 = ""
+    float  _v1 = 0.0
+    string _n2 = ""
+    float  _v2 = 0.0
+    if math.abs(_c_spx) >= _floor
+        _n1 := "SPY"
+        _v1 := _c_spx
+    if math.abs(_c_vix) >= _floor
+        if _n1 == "" or math.abs(_c_vix) > math.abs(_v1)
+            _n2 := _n1
+            _v2 := _v1
+            _n1 := "VIX"
+            _v1 := _c_vix
+        else if _n2 == "" or math.abs(_c_vix) > math.abs(_v2)
+            _n2 := "VIX"
+            _v2 := _c_vix
+    if math.abs(_c_dx) >= _floor
+        if _n1 == "" or math.abs(_c_dx) > math.abs(_v1)
+            _n2 := _n1
+            _v2 := _v1
+            _n1 := "DXY"
+            _v1 := _c_dx
+        else if _n2 == "" or math.abs(_c_dx) > math.abs(_v2)
+            _n2 := "DXY"
+            _v2 := _c_dx
+    if math.abs(_c_uy) >= _floor
+        if _n1 == "" or math.abs(_c_uy) > math.abs(_v1)
+            _n2 := _n1
+            _v2 := _v1
+            _n1 := "US10Y"
+            _v1 := _c_uy
+        else if _n2 == "" or math.abs(_c_uy) > math.abs(_v2)
+            _n2 := "US10Y"
+            _v2 := _c_uy
+    if math.abs(_c_int) >= _floor
+        if _n1 == "" or math.abs(_c_int) > math.abs(_v1)
+            _n2 := _n1
+            _v2 := _v1
+            _n1 := "Interaction"
+            _v1 := _c_int
+        else if _n2 == "" or math.abs(_c_int) > math.abs(_v2)
+            _n2 := "Interaction"
+            _v2 := _c_int
+    if math.abs(_c_nl) >= _floor
+        if _n1 == "" or math.abs(_c_nl) > math.abs(_v1)
+            _n2 := _n1
+            _v2 := _v1
+            _n1 := "NL"
+            _v1 := _c_nl
+        else if _n2 == "" or math.abs(_c_nl) > math.abs(_v2)
+            _n2 := "NL"
+            _v2 := _c_nl
+
+    expl_top1_name  := _n1
+    expl_top1_value := _v1
+    expl_top2_name  := _n2
+    expl_top2_value := _v2
+
+    // Display the explanation only when its numerical identity is satisfied.
+    coup_explain_ok := expl_ok
+
+    // Commit snapshots after the explanation; these anchor the next event.
+    expl_sn_spx_p := spx_sn
+    expl_w_spx_p  := wfs
+    expl_sn_vix_p := -vix_sn
+    expl_w_vix_p  := wfv
+    expl_sn_dx_p  := -dxy_sn
+    expl_w_dx_p   := wfd
+    expl_sn_uy_p  := -us10y_sn
+    expl_w_uy_p   := wfu
+    expl_state_p  := tfps_state
+
+// 15 / Confirmed model-event statistics
+// Admit new model observations only when feed and return checks pass.
+// Scheduled stale feeds can coexist with current feeds; outages are excluded.
+// Measured zero returns remain eligible.
+bool ext_has_current = SPY_dataStatus == data_CURRENT or VIX_dataStatus == data_CURRENT or DXY_dataStatus == data_CURRENT or US10Y_dataStatus == data_CURRENT
+bool ext_feed_ok = (SPY_dataStatus == data_CURRENT or SPY_dataStatus == data_EXPECTED_STALE) and (VIX_dataStatus == data_CURRENT or VIX_dataStatus == data_EXPECTED_STALE) and (DXY_dataStatus == data_CURRENT or DXY_dataStatus == data_EXPECTED_STALE) and (US10Y_dataStatus == data_CURRENT or US10Y_dataStatus == data_EXPECTED_STALE)
+bool ext_has_new = spx_impulse_new or vix_impulse_new or dxy_impulse_new or us10y_impulse_new
+bool ext_returns_ok = (not spx_impulse_new or spx_impulse_ok) and (not vix_impulse_new or vix_impulse_ok) and (not dxy_impulse_new or dxy_impulse_ok) and (not us10y_impulse_new or us10y_impulse_ok)
+bool impulse_event = can_update and not coarse_topo and ext_has_current and ext_feed_ok and ext_has_new and ext_returns_ok and not na(tfps_impulse)
+bool state_event = impulse_event and spx_state_ok and vix_state_ok and dxy_state_ok and us10y_state_ok and not na(tfps_state) and not na(weighted_state)
+
+// Build the reference from previous eligible observations only. Sort a copy
+// for quartiles, preserving FIFO order. Require a full sample and check
+// dispersion before testing the current observation, then append it.
+f_ext_reference(array<float> observations, int length) =>
+    float center = na
+    float scale = na
+    if array.size(observations) == length
+        array<float> sorted = array.copy(observations)
+        array.sort(sorted, order.ascending)
+        center := array.percentile_linear_interpolation(sorted, 50.0)
+        scale := (array.percentile_linear_interpolation(sorted, 75.0) - array.percentile_linear_interpolation(sorted, 25.0)) / 1.349
+    [center, scale]
+
+f_ext_append(array<float> observations, float value, int length) =>
+    array.push(observations, value)
+    if array.size(observations) > length
+        array.shift(observations)
+
+var array<float> state_reference = array.new_float()
+var array<float> impulse_reference = array.new_float()
+var float impulse_upper = na
+var float impulse_lower = na
+var int impulse_ref_n = 0
+bool impulse_above = false
+bool impulse_below = false
+
+if can_update
+    impulse_ref_n := array.size(impulse_reference)
+    // Hold the previous envelope until a new qualified observation arrives.
+    // Limits are median ± 2 robust scale units, clipped to [-1, +1];
+    // a flat or incomplete reference has no valid envelope.
+    if impulse_event
+        impulse_upper := na
+        impulse_lower := na
+        [i_center, i_scale] = f_ext_reference(impulse_reference, extreme_lookback)
+        if not na(i_scale) and i_scale > 1e-6
+            impulse_upper := math.min(1.0, i_center + 2.0 * i_scale)
+            impulse_lower := math.max(-1.0, i_center - 2.0 * i_scale)
+            impulse_above := tfps_impulse > impulse_upper
+            impulse_below := tfps_impulse < impulse_lower
+        f_ext_append(impulse_reference, tfps_impulse, extreme_lookback)
+
+// Measure STATE momentum across accepted model events; hold slope and acceleration between them.
+var float momentum_prev_state = na
+var int momentum_event_ms = na
+var float tfps_slope = na
+var float tfps_accel = na
+bool momentum_turn_up = false
+bool momentum_turn_down = false
+
+if state_event
+    float prior_slope = tfps_slope
+    tfps_slope := na(momentum_prev_state) ? na : tfps_state - momentum_prev_state
+    tfps_accel := na(prior_slope) or na(tfps_slope) ? na : tfps_slope - prior_slope
+    momentum_turn_up := not na(tfps_accel) and prior_slope <= 0.0 and tfps_slope > 0.0 and tfps_accel > 0.01
+    momentum_turn_down := not na(tfps_accel) and prior_slope >= 0.0 and tfps_slope < 0.0 and tfps_accel < -0.01
+    momentum_prev_state := tfps_state
+    momentum_event_ms := time_close
+
+string momentum_state = "NEUTRAL"
+color momentum_color = color.new(#78909C, 0)
+
+if na(tfps_accel)
+    momentum_state := "AWAITING MODEL EVENTS"
+else if momentum_prev_state > 0.1
+    if tfps_accel > 0.01
+        momentum_state := "SUPPORT ACCELERATING"
+        momentum_color := color.new(#00FFFF, 0)
+    else if tfps_accel < -0.01
+        momentum_state := "SUPPORT FADING"
+        momentum_color := color.new(color.orange, 0)
+    else
+        momentum_state := "SUPPORT STEADY"
+        momentum_color := color.new(#00FFFF, 50)
+else if momentum_prev_state < -0.1
+    if tfps_accel < -0.01
+        momentum_state := "HEADWIND ACCELERATING"
+        momentum_color := color.new(color.orange, 0)
+    else if tfps_accel > 0.01
+        momentum_state := "HEADWIND FADING"
+        momentum_color := color.new(#78909C, 0)
+    else
+        momentum_state := "HEADWIND STEADY"
+        momentum_color := color.new(color.orange, 50)
+else
+    momentum_state := "NEUTRAL"
+    momentum_color := color.new(#78909C, 0)
+
+// 16 / STATE extreme regime for exhaustion
+// Standardize weighted STATE against its previous valid event window.
+// Enter at z ≥ 2 (support) or z ≤ -2 (headwinds). Exit support when z < 1.25
+// and headwinds when z > -1.25. Exhaustion marks an opposing momentum turn
+// in an established regime; its ability to anticipate BTC reversals is unverified.
+var bool in_extreme = false
+var float comp_scale_raw = na
+var float composite_z = na
+var int composite_extreme_side = 0
+var bool exh_fired_support = false
+var bool exh_fired_headwind = false
+bool exhaustion_from_support = false
+bool exhaustion_from_headwind = false
+
+float comp_z_enter = 2.0
+float comp_z_exit = 1.25
+
+if can_update
+    comp_scale_raw := na
+    composite_z := na
+    if state_event
+        if not in_extreme and math.abs(weighted_state) > 2.0
+            in_extreme := true
+        if in_extreme and math.abs(weighted_state) < 1.5
+            in_extreme := false
+        [s_center, s_scale] = f_ext_reference(state_reference, extreme_lookback)
+        comp_scale_raw := s_scale
+        if not na(s_scale) and s_scale > 1e-6
+            composite_z := (weighted_state - s_center) / s_scale
+            int prior_side = composite_extreme_side
+            // Evaluate the opposing turn against the established regime before checking its exit.
+            exhaustion_from_support := momentum_turn_down and prior_side == 1 and not exh_fired_support
+            exhaustion_from_headwind := momentum_turn_up and prior_side == -1 and not exh_fired_headwind
+            if exhaustion_from_support
+                exh_fired_support := true
+            if exhaustion_from_headwind
+                exh_fired_headwind := true
+            if composite_extreme_side == 1 and composite_z < comp_z_exit
+                composite_extreme_side := 0
+                exh_fired_support := false
+            if composite_extreme_side == -1 and composite_z > -comp_z_exit
+                composite_extreme_side := 0
+                exh_fired_headwind := false
+            if composite_extreme_side == 0
+                if composite_z >= comp_z_enter
+                    composite_extreme_side := 1
+                    exh_fired_support := false
+                else if composite_z <= -comp_z_enter
+                    composite_extreme_side := -1
+                    exh_fired_headwind := false
+        else
+            composite_extreme_side := 0
+            exh_fired_support := false
+            exh_fired_headwind := false
+        f_ext_append(state_reference, weighted_state, extreme_lookback)
+
+bool comp_scale_valid = not na(comp_scale_raw) and comp_scale_raw > 1e-6
+float composite_z_raw = composite_z
+
+// 17 / Qualitative regime labels
+// Summarize predefined combinations of normalized source states for interpretation.
+string regime = "NEUTRAL"
+color regime_color = color.new(color.gray, 0)
+
+if spx_sn > 0.5 and vix_sn < 0 and dxy_sn < 0 and us10y_sn < 0
+    regime := "RISK-ON / LIQUID"
+    regime_color := color.new(color.blue, 0)
+else if spx_sn < -0.5 and vix_sn > 0.5
+    regime := "RISK-OFF / VOL SHOCK"
+    regime_color := color.new(color.orange, 0)
+else if dxy_sn > 0.8 and spx_sn < 0
+    regime := "USD LIQUIDITY SHOCK"
+    regime_color := color.new(color.purple, 0)
+else if us10y_sn > 0.8
+    regime := "RATES SHOCK"
+    regime_color := color.new(color.red, 0)
+else if math.abs(spx_sn) > 1.0 and math.abs(dxy_sn) > 1.0
+    regime := spx_sn * dxy_sn < 0 ? "DECOUPLED" : "CONCORDANT"
+    regime_color := spx_sn * dxy_sn < 0 ? color.new(color.teal, 0) : color.new(color.lime, 0)
+else if math.abs(spx_sn) < 0.3 and math.abs(vix_sn) < 0.3
+    regime := "LOW VOL / CALM"
+    regime_color := color.new(color.silver, 0)
+else
+    regime := "MIXED SIGNALS"
+    regime_color := color.new(color.gray, 0)
+
+// 18 / Historical IC horizon display
+// Compare absolute in-sample IC across 1, 4 and 8 model bars when sample
+// counts qualify. The selected horizon describes historical association;
+// a predictive lead would require separate out-of-sample evidence.
+float best_ic = na
+int best_horizon = 0
+string horizon_status = "INSUFFICIENT DATA"
+
+if n_valid1 >= 30 and n_valid4 >= 30 and n_valid8 >= 30
+    float abs_ic1 = math.abs(ic1)
+    float abs_ic4 = math.abs(ic4)
+    float abs_ic8 = math.abs(ic8)
+
+    float max_abs = 0.0
+    best_horizon := 0
+
+    if abs_ic1 >= max_abs and abs_ic1 >= 0.1
+        max_abs := abs_ic1
+        best_horizon := 1
+    if abs_ic4 >= max_abs and abs_ic4 >= 0.1
+        max_abs := abs_ic4
+        best_horizon := 4
+    if abs_ic8 >= max_abs and abs_ic8 >= 0.1
+        max_abs := abs_ic8
+        best_horizon := 8
+
+    if best_horizon > 0
+        best_ic := max_abs
+        if best_horizon == 1
+            best_ic := ic1
+        else if best_horizon == 4
+            best_ic := ic4
+        else
+            best_ic := ic8
+        if best_ic > 0
+            horizon_status := "HIGHEST HISTORICAL IC HORIZON: " + str.tostring(best_horizon) + " BAR(S) (" + f_duration_label(best_horizon, model_tf_sec) + ")"
+        else
+            horizon_status := "REVERSED — OPPOSITE OF EXPECTED"
+    else
+        horizon_status := "NO STABLE PREDICTIVE HORIZON"
+
+
+// 19 / Model reliability and source activity
+// Retain wall-clock freshness for comparison; use session-aware freshness
+// to distinguish expected closures from delays. Reliability is a heuristic
+// quality score rather than a calibrated probability.
+float fresh_score_legacy = 1.0
+if legacy_spx_fs == "STALE"
+    fresh_score_legacy := 0.2
+else if legacy_spx_fs == "AGING"
+    fresh_score_legacy := math.min(fresh_score_legacy, 0.6)
+if legacy_vix_fs == "STALE"
+    fresh_score_legacy := math.min(fresh_score_legacy, 0.2)
+else if legacy_vix_fs == "AGING"
+    fresh_score_legacy := math.min(fresh_score_legacy, 0.6)
+if legacy_dxy_fs == "STALE"
+    fresh_score_legacy := math.min(fresh_score_legacy, 0.2)
+else if legacy_dxy_fs == "AGING"
+    fresh_score_legacy := math.min(fresh_score_legacy, 0.6)
+if legacy_us10y_fs == "STALE"
+    fresh_score_legacy := math.min(fresh_score_legacy, 0.2)
+else if legacy_us10y_fs == "AGING"
+    fresh_score_legacy := math.min(fresh_score_legacy, 0.6)
+
+float sample_score_legacy = float(math.min(array.size(arr_sig), 50)) / 50.0
+float ic_stab_legacy = not na(ic1) and math.abs(ic1) >= 0.2 ? 1.0 : (not na(ic1) and math.abs(ic1) >= 0.1 ? 0.6 : 0.3)
+
+int agree_legacy = 0
+if contrib_spx > 0
+    agree_legacy += 1
+if contrib_vix > 0
+    agree_legacy += 1
+if contrib_dxy > 0
+    agree_legacy += 1
+if contrib_us10y > 0
+    agree_legacy += 1
+float agr_score_legacy = float(agree_legacy) / 4.0
+
+float reliability_legacy = fresh_score_legacy * 30.0 + sample_score_legacy * 30.0 + ic_stab_legacy * 20.0 + agr_score_legacy * 20.0
+if legacy_spx_fs == "STALE" or legacy_vix_fs == "STALE"
+    reliability_legacy := reliability_legacy * 0.5
+reliability_legacy := reliability_legacy > 100.0 ? 100.0 : reliability_legacy < 0.0 ? 0.0 : reliability_legacy
+
+// Combine session freshness, sample depth, IC magnitude and factor agreement into reliability.
+float fresh_score_session = 1.0
+if SPY_dataStatus == "UNEXPECTED_STALE"
+    fresh_score_session := 0.4
+else if SPY_dataStatus == "NO_DATA"
+    fresh_score_session := math.min(fresh_score_session, 0.3)
+if VIX_dataStatus == "UNEXPECTED_STALE"
+    fresh_score_session := math.min(fresh_score_session, 0.4)
+else if VIX_dataStatus == "NO_DATA"
+    fresh_score_session := math.min(fresh_score_session, 0.3)
+if DXY_dataStatus == "UNEXPECTED_STALE"
+    fresh_score_session := math.min(fresh_score_session, 0.4)
+else if DXY_dataStatus == "NO_DATA"
+    fresh_score_session := math.min(fresh_score_session, 0.3)
+if US10Y_dataStatus == "UNEXPECTED_STALE"
+    fresh_score_session := math.min(fresh_score_session, 0.4)
+else if US10Y_dataStatus == "NO_DATA"
+    fresh_score_session := math.min(fresh_score_session, 0.3)
+
+float sample_score_session = float(math.min(array.size(arr_sig), 50)) / 50.0
+float ic_stab_session = not na(ic1) and math.abs(ic1) >= 0.2 ? 1.0 : (not na(ic1) and math.abs(ic1) >= 0.1 ? 0.6 : 0.3)
+
+int agree_session = 0
+if contrib_spx > 0
+    agree_session += 1
+if contrib_vix > 0
+    agree_session += 1
+if contrib_dxy > 0
+    agree_session += 1
+if contrib_us10y > 0
+    agree_session += 1
+float agr_score_session = float(agree_session) / 4.0
+
+float reliability_session = fresh_score_session * 30.0 + sample_score_session * 30.0 + ic_stab_session * 20.0 + agr_score_session * 20.0
+reliability_session := reliability_session > 100.0 ? 100.0 : reliability_session < 0.0 ? 0.0 : reliability_session
+
+// Classify macro activity by current source count; presentation refines inactive states.
+int macro_sources_current = 0
+if SPY_dataStatus == "CURRENT"
+    macro_sources_current += 1
+if VIX_dataStatus == "CURRENT"
+    macro_sources_current += 1
+if DXY_dataStatus == "CURRENT"
+    macro_sources_current += 1
+if US10Y_dataStatus == "CURRENT"
+    macro_sources_current += 1
+
+string macroActivity = "MACRO_ACTIVITY_CLOSED"
+if macro_sources_current >= 4
+    macroActivity := "MACRO_ACTIVITY_ACTIVE"
+else if macro_sources_current >= 2
+    macroActivity := "MACRO_ACTIVITY_PARTIAL"
+else if macro_sources_current >= 1
+    macroActivity := "MACRO_ACTIVITY_LOW"
+
+float reliabilityDelta = reliability_session - reliability_legacy
+
+float reliability = reliability_session
+
+// 20 / Visual language avoiding Amygdala triggers according to latest studies
+// Cyan denotes support, amber denotes headwinds, and gray bars show IMPULSE
+// relative to zero. Circles highlight unusually large eligible impulses.
+color support_col = #00B8D4
+color headwind_col = color.orange
+color neutral_col = #78909C
+color impulse_base_col = #90A4AE
+
+// Vary STATE-line opacity with acceleration.
+int mom_transparency = tfps_accel > 0.02 ? 5 : tfps_accel < -0.02 ? 55 : 30
+
+// Select a display state: ACTIVE, MARKET_CLOSED, DATA_UNAVAILABLE or
+// UNKNOWN_CALENDAR using current feeds, expected publication and calendar knowledge.
+color state_col_base = tfps_state > 0.2 ? color.new(support_col, mom_transparency) : tfps_state < -0.2 ? color.new(headwind_col, mom_transparency) : color.new(neutral_col, mom_transparency)
+bool v156_any_expected_now = SPY_expectedToPublishNow or VIX_expectedToPublishNow or DXY_expectedToPublishNow or US10Y_expectedToPublishNow
+bool v156_calendar_ok = HOLIDAY_CALENDAR_STATUS == "CALENDAR_OK"
+bool v156_known_weekend = f_is_known_weekend(int(decisionClock))
+// A closed session with an unknown calendar stays UNKNOWN_CALENDAR only when the
+// closure is not a known weekly weekend; known weekends classify as MARKET_CLOSED.
+string v156_displayState = macroActivity != "MACRO_ACTIVITY_CLOSED" ? "ACTIVE" : not (v156_calendar_ok or v156_known_weekend) ? "UNKNOWN_CALENDAR" : v156_any_expected_now ? "DATA_UNAVAILABLE" : "MARKET_CLOSED"
+// Hide STATE during scheduled closure; use a warning tint when expected data are unavailable.
+color state_col = v156_displayState == "MARKET_CLOSED" ? color.new(state_col_base, 100) : v156_displayState == "DATA_UNAVAILABLE" ? color.new(color.orange, 35) : state_col_base
+
+int imp_transp = math.abs(tfps_impulse) >= 0.35 ? 38 : math.abs(tfps_impulse) >= 0.15 ? 55 : 72
+color imp_col = color.new(impulse_base_col, imp_transp)
+
+// Tint strong STATE regimes using the shared palette; soften the background on light charts.
+int regime_bg_transp = theme == "Dark" ? 88 : 93
+bgcolor(tfps_state > 0.5 ? color.new(support_col, regime_bg_transp) : tfps_state < -0.5 ? color.new(headwind_col, regime_bg_transp) : na, title="Strong macro regime band")
+
+bool show_impulse_band = input.bool(true, "Show adaptive IMPULSE band", group=grp_visual, tooltip="Shows the usual range of recent IMPULSE values. The limits use previous valid observations and stay in place during temporary data gaps or while waiting for the next update. The band disappears when no source is active or expected to publish, or when there is no usable reference.")
+bool show_impulse_dots = input.bool(true, "Show IMPULSE extreme dots", group=grp_visual, tooltip="A circle marks a new, valid confirmed IMPULSE outside its adaptive range. During a data gap the last range can remain visible, but no new circle is drawn without eligible evidence.")
+
+color env_color = color.new(neutral_col, 68)
+// Hold the visible envelope during active or expected publication; hide it during closures.
+bool env_visible = show_impulse_band and not coarse_topo and (ext_has_current or v156_any_expected_now)
+env_hi_plot = plot(env_visible ? impulse_upper : na, "IMPULSE envelope upper", env_color, style=plot.style_linebr)
+env_lo_plot = plot(env_visible ? impulse_lower : na, "IMPULSE envelope lower", env_color, style=plot.style_linebr)
+fill(env_hi_plot, env_lo_plot, color.new(neutral_col, 88), title="Adaptive IMPULSE envelope", fillgaps=false)
+plotshape(show_impulse_dots and impulse_above, "IMPULSE above envelope", shape.circle, location.top, color.new(support_col, 25), size=size.small)
+plotshape(show_impulse_dots and impulse_below, "IMPULSE below envelope", shape.circle, location.bottom, color.new(headwind_col, 25), size=size.small)
+
+// Draw IMPULSE at model-event intervals; show zero height when all macro sources are inactive.
+plot(show_impulse and can_update ? (macroActivity == "MACRO_ACTIVITY_CLOSED" ? 0.0 : tfps_impulse) : na, "TFPS IMPULSE", color=imp_col, linewidth=2, style=plot.style_columns, histbase=0)
+
+plot(show_thresholds ? 0.5 : na, "Strong Support", color=color.new(support_col, 72), linewidth=1, style=plot.style_line)
+plot(show_thresholds ? 0.2 : na, "Support", color=color.new(support_col, 86), linewidth=1, style=plot.style_line)
+plot(0.0, "Zero Line", color=color.new(color.gray, 45), linewidth=1, style=plot.style_line)
+plot(show_thresholds ? -0.2 : na, "Headwind", color=color.new(headwind_col, 86), linewidth=1, style=plot.style_line)
+plot(show_thresholds ? -0.5 : na, "Strong Headwind", color=color.new(headwind_col, 72), linewidth=1, style=plot.style_line)
+
+// Draw STATE on the model clock. Optional diamonds and crosses highlight changes in momentum.
+plot(can_update ? tfps_state : na, "TFPS STATE", color=state_col, linewidth=3, style=plot.style_line)
+
+plotshape((show_turns and momentum_turn_up) ? tfps_state : na, "Momentum Turn Up", shape.diamond, location.absolute, color.new(support_col, 30), size=size.small)
+plotshape((show_turns and momentum_turn_down) ? tfps_state : na, "Momentum Turn Down", shape.diamond, location.absolute, color.new(headwind_col, 30), size=size.small)
+
+plotshape((show_exhaustion and exhaustion_from_support) ? tfps_state : na, "Support Exhaustion", shape.xcross, location.absolute, color.new(headwind_col, 40), size=size.small)
+plotshape((show_exhaustion and exhaustion_from_headwind) ? tfps_state : na, "Headwind Exhaustion", shape.xcross, location.absolute, color.new(support_col, 40), size=size.small)
+
+// 21 / Optional historical validation log
+// Optional logs record event clocks, factor states, weights and outputs for validation.
+
+
+int oracle_from = input.time(timestamp("1 Jan 2024 00:00 +0000"), "Oracle From (UTC)", group=grp_research, tooltip="First UTC date included in the optional research log. Use a narrower period when exporting diagnostic records for comparison with external tests.")
+int oracle_to = input.time(timestamp("31 Dec 2100 00:00 +0000"), "Oracle To (UTC)", group=grp_research, tooltip="Last UTC date included in the optional research log. This controls the log output period, not the dates used by the indicator's calculations.")
+
+if oracle and can_update and time >= oracle_from and time <= oracle_to
+    modelSeq += 1
+    obsSeq += 1
+    if model_event_pending and any_new and matured_1
+        aggPairSeq += 1
+    if model_event_pending and spx_new and matured_1
+        spxPairSeq += 1
+    if model_event_pending and vix_new and matured_1
+        vixPairSeq += 1
+    if model_event_pending and dxy_new and matured_1
+        dxyPairSeq += 1
+    if model_event_pending and us10y_new and matured_1
+        us10yPairSeq += 1
+
+    string msg = ""
+    msg += "TFPS90R12DO_R22|schema=R12DO-R22|kernelAuthority=R12D-R22|"
+    msg += "fixRev=ENV-02|"
+    msg += "chartTicker=" + syminfo.tickerid + "|"
+    msg += "chartTF=" + timeframe.period + "|"
+    msg += "chartTime=" + str.tostring(time) + "|"
+    msg += "modelTF=" + model_tf + "|"
+    msg += "modelTFMode=" + (follow_chart_tf ? "CHART" : "FIXED") + "|"
+    msg += "modelEvent=" + f_obool(can_update) + "|"
+    msg += "canUpdate=" + f_obool(can_update) + "|"
+    msg += "benchmark=" + bench_sym + "|"
+    
+    msg += "SPY_t=" + str.tostring(spx_tc) + "|"
+    msg += "SPY_new=" + f_obool(spx_new) + "|"
+    msg += "VIX_t=" + str.tostring(vix_tc) + "|"
+    msg += "VIX_new=" + f_obool(vix_new) + "|"
+    msg += "DXY_t=" + str.tostring(dxy_tc) + "|"
+    msg += "DXY_new=" + f_obool(dxy_new) + "|"
+    msg += "US10Y_t=" + str.tostring(us10y_tc) + "|"
+    msg += "US10Y_new=" + f_obool(us10y_new) + "|"
+    msg += "any_new=" + f_obool(any_new) + "|"
+    msg += "aggregatePairEvent=" + f_obool(can_update and any_new) + "|"
+    msg += "spxPairEvent=" + f_obool(can_update and spx_new) + "|"
+    msg += "vixPairEvent=" + f_obool(can_update and vix_new) + "|"
+    msg += "dxyPairEvent=" + f_obool(can_update and dxy_new) + "|"
+    msg += "us10yPairEvent=" + f_obool(can_update and us10y_new) + "|"
+    
+    msg += "bench_c1=" + f_onum(bench_cf) + "|"
+    msg += "bench_c2=" + f_onum(bench_c2) + "|"
+    msg += "bench_c5=" + f_onum(bench_c5) + "|"
+    msg += "bench_c9=" + f_onum(bench_c9) + "|"
+    msg += "ret1=" + f_onum(ret1) + "|"
+    msg += "ret4=" + f_onum(ret4) + "|"
+    msg += "ret8=" + f_onum(ret8) + "|"
+    msg += "modelSeq=" + str.tostring(modelSeq) + "|"
+    msg += "obsSeq=" + str.tostring(obsSeq) + "|"
+    msg += "aggregatePairSeq=" + str.tostring(aggPairSeq) + "|"
+    msg += "spxPairSeq=" + str.tostring(spxPairSeq) + "|"
+    msg += "vixPairSeq=" + str.tostring(vixPairSeq) + "|"
+    msg += "dxyPairSeq=" + str.tostring(dxyPairSeq) + "|"
+    msg += "us10yPairSeq=" + str.tostring(us10yPairSeq) + "|"
+    
+    int sigHistN = array.size(arr_sig)
+    int pair1N = array.size(arr_p1) / 2
+    int pair4N = array.size(arr_p4) / 2
+    int pair8N = array.size(arr_p8) / 2
+    int spxPairN = array.size(arr_px1) / 2
+    int vixPairN = array.size(arr_vx1) / 2
+    int dxyPairN = array.size(arr_dx1) / 2
+    int us10yPairN = array.size(arr_ux1) / 2
+    
+    msg += "sigHistN=" + str.tostring(sigHistN) + "|"
+    msg += "pair1N=" + str.tostring(pair1N) + "|"
+    msg += "pair4N=" + str.tostring(pair4N) + "|"
+    msg += "pair8N=" + str.tostring(pair8N) + "|"
+    msg += "spxPairN=" + str.tostring(spxPairN) + "|"
+    msg += "vixPairN=" + str.tostring(vixPairN) + "|"
+    msg += "dxyPairN=" + str.tostring(dxyPairN) + "|"
+    msg += "us10yPairN=" + str.tostring(us10yPairN) + "|"
+    msg += "predWin=" + str.tostring(pred_win) + "|"
+    
+    msg += "SPY_sR=" + f_onum(spx_sr) + "|"
+    msg += "SPY_sQ25=" + f_onum(spx_sq25) + "|"
+    msg += "SPY_sQ50=" + f_onum(spx_sq50) + "|"
+    msg += "SPY_sQ75=" + f_onum(spx_sq75) + "|"
+    msg += "SPY_sN=" + f_onum(spx_sn) + "|"
+    msg += "SPY_iR=" + f_onum(spx_ir) + "|"
+    msg += "SPY_iQ25=" + f_onum(spx_iq25) + "|"
+    msg += "SPY_iQ50=" + f_onum(spx_iq50) + "|"
+    msg += "SPY_iQ75=" + f_onum(spx_iq75) + "|"
+    msg += "SPY_iN=" + f_onum(spx_in) + "|"
+    msg += "SPY_iN_ev=" + f_onum(spx_in_ev) + "|"
+    msg += "SPY_iNew=" + f_obool(spx_impulse_new) + "|"
+    msg += "SPY_fW=" + f_onum(wfs) + "|"
+    msg += "SPY_IC=" + f_onum(ic_spx) + "|"
+    msg += "SPY_dW=" + f_onum(wd_spx) + "|"
+    msg += "SPY_cTR=" + f_onum(contrib_spx) + "|"
+    msg += "SPY_fresh=" + spx_fs + "|"
+    
+    msg += "VIX_sR=" + f_onum(vix_sr) + "|"
+    msg += "VIX_sQ25=" + f_onum(vix_sq25) + "|"
+    msg += "VIX_sQ50=" + f_onum(vix_sq50) + "|"
+    msg += "VIX_sQ75=" + f_onum(vix_sq75) + "|"
+    msg += "VIX_sN=" + f_onum(vix_sn) + "|"
+    msg += "VIX_iR=" + f_onum(vix_ir) + "|"
+    msg += "VIX_iQ25=" + f_onum(vix_iq25) + "|"
+    msg += "VIX_iQ50=" + f_onum(vix_iq50) + "|"
+    msg += "VIX_iQ75=" + f_onum(vix_iq75) + "|"
+    msg += "VIX_iN=" + f_onum(vix_in) + "|"
+    msg += "VIX_iN_ev=" + f_onum(vix_in_ev) + "|"
+    msg += "VIX_iNew=" + f_obool(vix_impulse_new) + "|"
+    msg += "VIX_fW=" + f_onum(wfv) + "|"
+    msg += "VIX_IC=" + f_onum(ic_vix) + "|"
+    msg += "VIX_dW=" + f_onum(wd_vix) + "|"
+    msg += "VIX_cTR=" + f_onum(contrib_vix) + "|"
+    msg += "VIX_fresh=" + vix_fs + "|"
+    
+    msg += "DXY_sR=" + f_onum(dxy_sr) + "|"
+    msg += "DXY_sQ25=" + f_onum(dxy_sq25) + "|"
+    msg += "DXY_sQ50=" + f_onum(dxy_sq50) + "|"
+    msg += "DXY_sQ75=" + f_onum(dxy_sq75) + "|"
+    msg += "DXY_sN=" + f_onum(dxy_sn) + "|"
+    msg += "DXY_iR=" + f_onum(dxy_ir) + "|"
+    msg += "DXY_iQ25=" + f_onum(dxy_iq25) + "|"
+    msg += "DXY_iQ50=" + f_onum(dxy_iq50) + "|"
+    msg += "DXY_iQ75=" + f_onum(dxy_iq75) + "|"
+    msg += "DXY_iN=" + f_onum(dxy_in) + "|"
+    msg += "DXY_iN_ev=" + f_onum(dxy_in_ev) + "|"
+    msg += "DXY_iNew=" + f_obool(dxy_impulse_new) + "|"
+    msg += "DXY_fW=" + f_onum(wfd) + "|"
+    msg += "DXY_IC=" + f_onum(ic_dxy) + "|"
+    msg += "DXY_dW=" + f_onum(wd_dxy) + "|"
+    msg += "DXY_cTR=" + f_onum(contrib_dxy) + "|"
+    msg += "DXY_fresh=" + dxy_fs + "|"
+    
+    msg += "US10Y_sR=" + f_onum(us10y_sr) + "|"
+    msg += "US10Y_sQ25=" + f_onum(us10y_sq25) + "|"
+    msg += "US10Y_sQ50=" + f_onum(us10y_sq50) + "|"
+    msg += "US10Y_sQ75=" + f_onum(us10y_sq75) + "|"
+    msg += "US10Y_sN=" + f_onum(us10y_sn) + "|"
+    msg += "US10Y_iR=" + f_onum(us10y_ir) + "|"
+    msg += "US10Y_iQ25=" + f_onum(us10y_iq25) + "|"
+    msg += "US10Y_iQ50=" + f_onum(us10y_iq50) + "|"
+    msg += "US10Y_iQ75=" + f_onum(us10y_iq75) + "|"
+    msg += "US10Y_iN=" + f_onum(us10y_in) + "|"
+    msg += "US10Y_iN_ev=" + f_onum(us10y_in_ev) + "|"
+    msg += "US10Y_iNew=" + f_obool(us10y_impulse_new) + "|"
+    msg += "US10Y_fW=" + f_onum(wfu) + "|"
+    msg += "US10Y_IC=" + f_onum(ic_us10y) + "|"
+    msg += "US10Y_dW=" + f_onum(wd_us10y) + "|"
+    msg += "US10Y_cTR=" + f_onum(contrib_us10y) + "|"
+    msg += "US10Y_fresh=" + us10y_fs + "|"
+    
+    msg += "lambda=" + f_onum(lambda) + "|"
+    msg += "effN=" + str.tostring(eff_n) + "|"
+    msg += "priorFallback=" + str.tostring(priorFallback) + "|"
+    msg += "weightCap=" + f_onum(cap) + "|"
+    msg += "weights_nonnegative=" + f_obool(weights_nonnegative) + "|"
+    msg += "weights_under_cap=" + f_obool(weights_under_cap) + "|"
+    msg += "weights_sum=" + f_onum(wsum) + "|"
+    msg += "weights_sum_ok=" + f_obool(weights_sum_ok) + "|"
+    msg += "weights_ok=" + f_obool(weights_ok) + "|"
+    msg += "wfs=" + f_onum(wfs) + "|"
+    msg += "wfv=" + f_onum(wfv) + "|"
+    msg += "wfd=" + f_onum(wfd) + "|"
+    msg += "wfu=" + f_onum(wfu) + "|"
+    
+    msg += "wState=" + f_onum(weighted_state) + "|"
+    msg += "TFPS_s=" + f_onum(tfps_state) + "|"
+    msg += "TFPS_i=" + f_onum(tfps_impulse) + "|"
+    msg += "slope=" + f_onum(tfps_slope) + "|"
+    msg += "accel=" + f_onum(tfps_accel) + "|"
+    msg += "reliability=" + str.tostring(reliability, "0.0000000000") + "|"
+    msg += "regime=" + regime + "|"
+    msg += "momentum=" + momentum_state + "|"
+    msg += "extreme=" + f_obool(in_extreme) + "|"
+    msg += "compositeZ=" + f_onum(composite_z) + "|"
+    msg += "compositeExtremeSide=" + str.tostring(composite_extreme_side) + "|"
+    msg += "turnUp=" + f_obool(momentum_turn_up) + "|"
+    msg += "turnDown=" + f_obool(momentum_turn_down) + "|"
+    msg += "exhaustSupport=" + f_obool(exhaustion_from_support) + "|"
+    msg += "exhaustHeadwind=" + f_obool(exhaustion_from_headwind) + "|"
+    msg += "IC1=" + f_onum(ic1) + "|"
+    msg += "n1=" + str.tostring(n_valid1) + "|"
+    msg += "IC4=" + f_onum(ic4) + "|"
+    msg += "n4=" + str.tostring(n_valid4) + "|"
+    msg += "IC8=" + f_onum(ic8) + "|"
+    msg += "n8=" + str.tostring(n_valid8) + "|"
+    msg += "IC_SPY=" + f_onum(ic_spx) + "|"
+    msg += "IC_VIX=" + f_onum(ic_vix) + "|"
+    msg += "IC_DXY=" + f_onum(ic_dxy) + "|"
+    msg += "IC_US10Y=" + f_onum(ic_us10y) + "|"
+    msg += "bestH=" + str.tostring(best_horizon) + "|"
+    msg += "hStatus=" + horizon_status + "|"
+    msg += "topo=" + (coarse_topo ? "COARSE_UNSUPPORTED" : fine_topo ? "FINE" : "SAME") + "|"
+    
+
+    msg += "decisionTimeOpen=" + str.tostring(time) + "|"
+    msg += "decisionTimeClose=" + str.tostring(time_close) + "|"
+    msg += "decisionClock=" + str.tostring(decisionClock) + "|"
+    msg += "decisionClockMode=" + decisionClockMode + "|"
+
+    msg += "SPY_tc=" + str.tostring(spx_tc) + "|"
+    msg += "SPY_tcc=" + str.tostring(spx_tcc) + "|"
+    msg += "VIX_tc=" + str.tostring(vix_tc) + "|"
+    msg += "VIX_tcc=" + str.tostring(vix_tcc) + "|"
+    msg += "DXY_tc=" + str.tostring(dxy_tc) + "|"
+    msg += "DXY_tcc=" + str.tostring(dxy_tcc) + "|"
+    msg += "US10Y_tc=" + str.tostring(us10y_tc) + "|"
+    msg += "US10Y_tcc=" + str.tostring(us10y_tcc) + "|"
+
+    msg += "SPY_sessionState=" + SPY_sessionState + "|"
+    msg += "SPY_sourceAgeMin=" + str.tostring(SPY_sourceAgeMin) + "|"
+    msg += "SPY_ageAnomaly=" + f_obool(SPY_ageAnomaly) + "|"
+    msg += "SPY_expectedToPublishNow=" + f_obool(SPY_expectedToPublishNow) + "|"
+    msg += "SPY_expectedNextUpdate=" + str.tostring(SPY_expectedNextUpdate) + "|"
+    msg += "SPY_expectedNextUpdateKnown=" + f_obool(SPY_expectedNextUpdateKnown) + "|"
+    msg += "SPY_dataStatus=" + SPY_dataStatus + "|"
+
+    msg += "VIX_sessionState=" + VIX_sessionState + "|"
+    msg += "VIX_sourceAgeMin=" + str.tostring(VIX_sourceAgeMin) + "|"
+    msg += "VIX_ageAnomaly=" + f_obool(VIX_ageAnomaly) + "|"
+    msg += "VIX_expectedToPublishNow=" + f_obool(VIX_expectedToPublishNow) + "|"
+    msg += "VIX_expectedNextUpdate=" + str.tostring(VIX_expectedNextUpdate) + "|"
+    msg += "VIX_expectedNextUpdateKnown=" + f_obool(VIX_expectedNextUpdateKnown) + "|"
+    msg += "VIX_dataStatus=" + VIX_dataStatus + "|"
+
+    msg += "DXY_sessionState=" + DXY_sessionState + "|"
+    msg += "DXY_sourceAgeMin=" + str.tostring(DXY_sourceAgeMin) + "|"
+    msg += "DXY_ageAnomaly=" + f_obool(DXY_ageAnomaly) + "|"
+    msg += "DXY_expectedToPublishNow=" + f_obool(DXY_expectedToPublishNow) + "|"
+    msg += "DXY_expectedNextUpdate=" + str.tostring(DXY_expectedNextUpdate) + "|"
+    msg += "DXY_expectedNextUpdateKnown=" + f_obool(DXY_expectedNextUpdateKnown) + "|"
+    msg += "DXY_dataStatus=" + DXY_dataStatus + "|"
+
+    msg += "US10Y_sessionState=" + US10Y_sessionState + "|"
+    msg += "US10Y_sourceAgeMin=" + str.tostring(US10Y_sourceAgeMin) + "|"
+    msg += "US10Y_ageAnomaly=" + f_obool(US10Y_ageAnomaly) + "|"
+    msg += "US10Y_expectedToPublishNow=" + f_obool(US10Y_expectedToPublishNow) + "|"
+    msg += "US10Y_expectedNextUpdate=" + str.tostring(US10Y_expectedNextUpdate) + "|"
+    msg += "US10Y_expectedNextUpdateKnown=" + f_obool(US10Y_expectedNextUpdateKnown) + "|"
+    msg += "US10Y_dataStatus=" + US10Y_dataStatus + "|"
+
+    msg += "freshScoreLegacy=" + str.tostring(fresh_score_legacy, "0.000000") + "|"
+    msg += "reliabilityLegacy=" + str.tostring(reliability_legacy, "0.000000") + "|"
+    msg += "freshScoreSessionAware=" + str.tostring(fresh_score_session, "0.000000") + "|"
+    msg += "reliabilitySessionAware=" + str.tostring(reliability_session, "0.000000") + "|"
+    msg += "reliabilityDelta=" + str.tostring(reliabilityDelta, "0.000000") + "|"
+    msg += "macroActivity=" + macroActivity + "|"
+    msg += "coup_short_sp=" + str.tostring(coup_short_sp) + "|"
+    msg += "coup_short_vx=" + str.tostring(coup_short_vx) + "|"
+    msg += "coup_short_dx=" + str.tostring(coup_short_dx) + "|"
+    msg += "coup_short_uy=" + str.tostring(coup_short_uy) + "|"
+    msg += "coup_gap_sp=" + str.tostring(coup_gap_sp) + "|"
+    msg += "coup_gap_vx=" + str.tostring(coup_gap_vx) + "|"
+    msg += "coup_gap_dx=" + str.tostring(coup_gap_dx) + "|"
+    msg += "coup_gap_uy=" + str.tostring(coup_gap_uy) + "|"
+
+    msg += "compositeScaleRaw=" + f_onum(comp_scale_raw) + "|"
+    msg += "compositeScaleValid=" + f_obool(comp_scale_valid) + "|"
+    msg += "compositeZRaw=" + f_onum(composite_z_raw) + "|"
+    msg += "stateEvent=" + f_obool(state_event) + "|"
+    msg += "impulseEvent=" + f_obool(impulse_event) + "|"
+    msg += "impulseUpper=" + f_onum(impulse_upper) + "|"
+    msg += "impulseLower=" + f_onum(impulse_lower) + "|"
+    msg += "impulseAbove=" + f_obool(impulse_above) + "|"
+    msg += "impulseBelow=" + f_obool(impulse_below) + "|"
+    msg += "stateRefN=" + str.tostring(array.size(state_reference)) + "|"
+    msg += "impulseRefN=" + str.tostring(array.size(impulse_reference)) + "|"
+    msg += "impulsePriorN=" + str.tostring(impulse_ref_n) + "|"
+    msg += "couplingContractOK=" + f_obool(coup_contract_ok) + "|"
+
+    log.info(msg)
+
+
+// 22 / Coupling-first dashboard
+// COMPACT shows essential readings; STANDARD adds explanations and feed health;
+// RESEARCH includes detailed factor statistics. All profiles use the same model values.
+string ui_profile = input.string("STANDARD", "UI profile", group="1. QUICK START",
+    options=["COMPACT", "STANDARD", "RESEARCH"],
+    tooltip="Choose how much detail appears in the dashboard. Compact shows the essentials; Standard adds interpretation and data quality; Research includes the factor-by-factor statistics.")
+bool ui_factor_detail = input.bool(true, "Factor detail row", group="4. VISUAL EXPERIENCE",
+    tooltip="In Research view, show the detailed contribution, weight, historical correlation and freshness of each market. Hide the row if you prefer a smaller dashboard.")
+bool ui_context = input.bool(true, "Context section", group="4. VISUAL EXPERIENCE",
+    tooltip="Show the dashboard's short explanation of the current macro backdrop, its main driver and any warnings about delayed data.")
+
+// Translate STATE and IMPULSE thresholds into concise descriptive labels.
+string st_label = tfps_state > 0.5 ? "STRONG SUPPORT" : tfps_state > 0.2 ? "SUPPORT" : tfps_state < -0.5 ? "STRONG HEADWIND" : tfps_state < -0.2 ? "HEADWIND" : "NEUTRAL"
+string st_sym   = tfps_state > 0.2 ? "▲" : tfps_state < -0.2 ? "▼" : "◆"
+string imp_label = tfps_impulse > 0.1 ? "POSITIVE" : tfps_impulse < -0.1 ? "NEGATIVE" : "FLAT"
+// Use the last model-event descriptor.
+var string impulse_env_label = "BAND WARM-UP"
+if can_update
+    impulse_env_label := na(impulse_upper) ? (impulse_ref_n < extreme_lookback ? "BAND WARM-UP" : "BAND UNAVAILABLE") : not impulse_event ? "LAST BAND HELD · NO NEW ELIGIBLE EVENT" : impulse_above ? "ABOVE BAND" : impulse_below ? "BELOW BAND" : "IN BAND"
+string imp_sym   = tfps_impulse > 0.1 ? "▲" : tfps_impulse < -0.1 ? "▼" : "◆"
+
+// Display the previous confirmed chart close as a separate reference clock.
+int confirm_ms = na(time_close[1]) ? time_close : time_close[1]
+int _mins_day = int((confirm_ms / 60000) % 1440)
+int confirm_h = int(math.floor(_mins_day / 60))
+int confirm_m = _mins_day % 60
+string confirm_utc = (confirm_h < 10 ? "0" : "") + str.tostring(confirm_h) + ":" + (confirm_m < 10 ? "0" : "") + str.tostring(confirm_m) + " UTC"
+
+
+// Summarize observed feed freshness.
+string spy_fresh = SPY_dataStatus == data_CURRENT ? "OK✓" : SPY_dataStatus == data_EXPECTED_STALE ? "EXP⏱" : SPY_dataStatus == data_UNEXPECTED_STALE ? "LATE!" : "NA?"
+string vix_fresh = VIX_dataStatus == data_CURRENT ? "OK✓" : VIX_dataStatus == data_EXPECTED_STALE ? "EXP⏱" : VIX_dataStatus == data_UNEXPECTED_STALE ? "LATE!" : "NA?"
+string dxy_fresh = DXY_dataStatus == data_CURRENT ? "OK✓" : DXY_dataStatus == data_EXPECTED_STALE ? "EXP⏱" : DXY_dataStatus == data_UNEXPECTED_STALE ? "LATE!" : "NA?"
+string us10y_fresh = US10Y_dataStatus == data_CURRENT ? "OK✓" : US10Y_dataStatus == data_EXPECTED_STALE ? "EXP⏱" : US10Y_dataStatus == data_UNEXPECTED_STALE ? "LATE!" : "NA?"
+
+fresh_col(s) =>
+    s == "OK✓" ? color.new(support_col, 55) : s == "LATE!" ? color.new(headwind_col, 45) : color.new(neutral_col, 65)
+
+// Format absolute timestamps in UTC.
+f_coup_utc(int ms) =>
+    string out = "—"
+    if not na(ms)
+        int _cuc_mins = int((ms / 60000) % 1440)
+        int hh = int(math.floor(_cuc_mins / 60))
+        int mm = _cuc_mins % 60
+        out := (hh < 10 ? "0" : "") + str.tostring(hh) + ":" + (mm < 10 ? "0" : "") + str.tostring(mm) + " UTC"
+    out
+// Distinguish no pairs (n=0), insufficient evidence (n<30), and an estimated rho of zero.
+f_chip_n_text(int n) =>
+    string out = "n=0"
+    if not na(n) and n > 0
+        out := n < 30 ? "n<30 (" + str.tostring(n) + ")" : "n=" + str.tostring(n)
+    out
+
+f_chip_rho(float rho, int n) =>
+    string out = f_chip_n_text(n)
+    if not na(rho) and not na(n) and n >= 30
+        out := str.tostring(rho, "0.00")
+    out
+
+f_chip_sign(int sgn) =>
+    string out = "·"
+    if not na(sgn)
+        out := sgn > 0 ? "+" : sgn < 0 ? "inv" : "0"
+    out
+
+f_chip_dot(bool stable, float rho) =>
+    string out = "–"
+    if not na(rho)
+        out := stable ? "●" : "○"
+    out
+
+// Use coupling colors to describe evidence and co-movement, independently of BTC direction.
+f_coup_bg(string state) =>
+    color bg = color.new(neutral_col, 62)
+    if state == "STRONGLY COUPLED"
+        bg := color.new(#4A5A78, 25)
+    else if state == "MODERATELY COUPLED"
+        bg := color.new(#5A6478, 40)
+    else if state == "MIXED RELATIONSHIPS"
+        bg := color.new(#6A5A78, 40)
+    else if state == "WEAKLY COUPLED"
+        bg := color.new(neutral_col, 55)
+    else if state == "PARTIAL EVIDENCE"
+        bg := color.new(#7A6A4A, 45)
+    bg
+
+f_fmt_contrib(float v) =>
+    str.tostring(v, "0.000")
+
+// Rank current factors by absolute weighted STATE contribution.
+// WHY separately ranks the drivers of the latest change.
+f_resolve_dom() =>
+    string _name = "SPY"
+    float _val = contrib_spx
+    if math.abs(contrib_vix) > math.abs(_val)
+        _name := "VIX"
+        _val := contrib_vix
+    if math.abs(contrib_dxy) > math.abs(_val)
+        _name := "DXY"
+        _val := contrib_dxy
+    if math.abs(contrib_us10y) > math.abs(_val)
+        _name := "US10Y"
+        _val := contrib_us10y
+    [_name, _val]
+
+[dom_name, dom_val] = f_resolve_dom()
+
+
+// Summarize current STATE, acceleration, dominant factor and known feed delays.
+string late_factors = (spy_fresh == "LATE!" ? "SPY " : "") + (vix_fresh == "LATE!" ? "VIX " : "") + (dxy_fresh == "LATE!" ? "DXY " : "") + (us10y_fresh == "LATE!" ? "US10Y" : "")
+bool thesis_support = tfps_state > 0.2
+bool thesis_headwind = tfps_state < -0.2
+bool thesis_strengthening = tfps_accel > 0.01
+bool thesis_weakening = tfps_accel < -0.01
+
+string trader_thesis = ""
+if thesis_support and thesis_strengthening
+    trader_thesis := "Macro support is positive and strengthening."
+else if thesis_support and thesis_weakening
+    trader_thesis := "Macro support remains positive, but is weakening."
+else if thesis_support
+    trader_thesis := "Macro support is positive and steady."
+else if thesis_headwind and thesis_weakening
+    trader_thesis := "Macro headwind is negative and intensifying."
+else if thesis_headwind and thesis_strengthening
+    trader_thesis := "Macro headwind remains negative, but is easing."
+else if thesis_headwind
+    trader_thesis := "Macro headwind is negative and steady."
+else
+    trader_thesis := "No clear macro pressure — factors are balanced."
+
+string thesis_driver = "\nTop: " + dom_name + " " + str.tostring(dom_val, "0.00")
+string thesis_fresh = late_factors != "" ? "  ⚠ " + late_factors + " late" : (reliability < 40 ? "  ⚠ data stale" : "")
+string trader_thesis_full = trader_thesis + thesis_driver + thesis_fresh
+
+// Use a shared theme palette across dashboard profiles.
+bool dk = theme == "Dark"
+color tc    = dk ? color.rgb(222, 224, 232) : color.rgb(32, 34, 44)
+color tc2   = dk ? color.rgb(148, 154, 170) : color.rgb(96, 100, 114)
+color hbg   = dk ? color.rgb(24, 26, 38) : color.rgb(226, 228, 236)
+color rbg   = dk ? color.rgb(30, 32, 45) : color.rgb(243, 244, 249)
+color rba   = dk ? color.rgb(26, 28, 40) : color.rgb(236, 237, 244)
+color panel = dk ? color.rgb(18, 20, 30) : color.rgb(250, 250, 253)
+color accent = dk ? color.rgb(64, 70, 96) : color.rgb(178, 182, 198)
+
+// Reserve profile-specific rows; each renderer returns the next available index.
+int rows_compact = 6
+int rows_standard = 8
+int rows_research = 16
+int tbl_rows = ui_profile == "COMPACT" ? rows_compact + 2 : ui_profile == "STANDARD" ? rows_standard + 3 : rows_research + 5
+
+var table tbl = table.new(position.middle_right, 5, tbl_rows,
+    border_width=1, bgcolor=panel, border_color=color.new(color.gray, 70))
+
+// Keep cell labels short and explain the interpretation in tooltips.
+string tp_header = "This summary shows how closely Bitcoin has moved with the four traditional markets during matched one-hour periods. 'Strength' summarizes the relationship; 'Pairs' counts usable observations; 'Cover' shows how full the rolling evidence window is. Partial evidence means some markets had too little usable data."
+
+string tp_factor_info = "Each row summarizes one market's relationship with Bitcoin. Compare the direction and strength of the correlation, the number of matched hourly observations, and whether that market's latest data are current or delayed."
+
+string tp_factor_spy = "SPY tracks broad U.S. equity-market risk appetite. Its correlation shows whether confirmed hourly SPY and Bitcoin moves have tended to go together (positive) or in opposite directions (negative). The sample count and feed status help judge how much evidence is available."
+
+string tp_factor_vix = "VIX tracks expected equity-market volatility. A negative VIX-Bitcoin correlation means rising market stress has tended to coincide with falling Bitcoin prices in the selected sample. Check the pair count and feed status before drawing conclusions."
+
+string tp_factor_dxy = "DXY tracks the U.S. dollar. A negative DXY-Bitcoin correlation means dollar strength has tended to coincide with weaker Bitcoin prices in the selected sample. Correlations can change with market conditions."
+
+string tp_factor_us10y = "US10Y tracks the U.S. 10-year Treasury yield. This row compares its confirmed hourly changes with Bitcoin moves. Check whether the relationship is positive or negative, how many pairs support it, and how recent the feed is."
+
+string tp_chip_spy = "Historical SPY-Bitcoin co-movement over matched hourly intervals, including exchange-session offsets. Positive values mean the two tended to move together; negative values mean opposite movement. Fewer than 30 valid pairs are too few to display a correlation."
+
+string tp_chip_vix = "Historical VIX-Bitcoin co-movement over matched hourly intervals, including the VIX feed's session timing. Negative values often indicate that greater market stress coincided with weaker Bitcoin prices. At least 30 valid pairs are needed to display the correlation."
+
+string tp_chip_dxy = "Historical relationship between hourly U.S. dollar moves and Bitcoin returns. Positive correlation means they tended to rise or fall together; negative means they tended to move in opposite directions. A missing reading can reflect limited matched observations."
+
+string tp_chip_us10y = "Historical relationship between changes in the U.S. 10-year Treasury yield and Bitcoin returns over matching one-hour intervals. Check the sign, sample size and stability before interpreting the result."
+
+string tp_state = "STATE summarizes the modeled macro backdrop on a scale from -1 to +1. Values above +0.2 suggest supportive conditions; values below -0.2 suggest headwinds. It combines SPY, VIX, the dollar and Treasury yields rather than measuring Bitcoin orders directly."
+
+string tp_impulse = "IMPULSE combines newly confirmed factor moves. Positive bars suggest supportive momentum; negative bars suggest headwinds. The adaptive band describes the recent distribution of valid model-event impulses; circles mark observations outside that range. The MOM field describes changes in confirmed STATE."
+
+string tp_why = "WHY explains the most recent confirmed change in STATE. It separates changes in market readings from changes in their model weights and shows the largest contributors. If the parts cannot be reconciled with the total change, the explanation is withheld rather than guessed."
+
+string tp_thesis = "A plain-language summary of the current macro backdrop, its strongest driver and whether the readings are fresh. Use it as context alongside Bitcoin's chart rather than as an instruction to trade."
+
+string tp_feeds = "Check whether each market is supplying timely data. OK means current; EXP means a pause is expected; LATE means an update is overdue; NA means no usable data. A closed market is different from a broken feed. The g and s counters show rejected hourly coupling intervals: g = missing data or endpoint, s = nonstandard-duration or non-contiguous interval (e.g. a shortened final bar before an early close). Rejected intervals never enter the correlation."
+
+string tp_evidence = "Shows how many matched hourly observations support each correlation and whether the relationship remains similar across two parts of the sample. This is a consistency check, not a statistical guarantee."
+
+string tp_ic = "IC compares earlier TFPS readings with Bitcoin returns observed later, over 1, 4 and 8 model bars. Its sign and size describe historical association. Even a relatively large IC is not proof of an out-of-sample forecasting advantage."
+
+string tp_weight = "Shows how strongly each market contributes to STATE. The model starts from the four prior weights and may adjust them when enough historical evidence becomes available. These percentages are model settings, not measured institutional capital flows."
+
+string tp_rel = "A 0-100 quality indicator based on the freshness of the market data and the amount and consistency of available model evidence. Higher scores indicate a better-supported reading, not a probability that Bitcoin will rise."
+
+string tp_leadership = "Coupling compares moves over the same hour. It measures whether markets move together, not which market moved first. The separate IC horizons look at earlier model readings versus later Bitcoin returns, but are still historical measurements."
+
+string tp_footer = "Shows which version and display settings are active. Changing the panel's appearance does not change the underlying market calculations."
+
+string tp_identity = "Identifies the active TFPS version, dashboard layout and analysis-timeframe mode so you can check which settings produced the current view."
+
+// Dashboard renderers
+// Compose profile-specific table sections independently of computation.
+
+// Show aggregate co-movement and evidence coverage first.
+f_render_coupling_header(table tbl, int row) =>
+    int r = row
+    string coup_ev = coup_runtime_enabled ? "Pairs " + str.tostring(coup_spx_n + coup_vix_n + coup_dxy_n + coup_us10y_n) + " · Cover " + (na(coup_cov) ? "—" : str.tostring(coup_cov * 100, "0") + "%") : "Pairs — · Cover —"
+    string coup_strength = na(coup_A_mag) ? "—" : str.tostring(coup_A_mag, "0.00")
+    table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=f_coup_bg(coup_header_state), text_size=size.small)
+    table.merge_cells(tbl, 1, r, 4, r)
+    table.cell(tbl, 1, r, "BTC-TRADFI COUPLING  " + coup_header_state + "\n· Strength " + coup_strength + " · " + coup_ev + " · Last " + f_coup_utc(coup_last_valid),
+        text_color=tc, bgcolor=f_coup_bg(coup_header_state), text_size=size.small)
+    table.cell_set_tooltip(tbl, 1, r, tp_header)
+    r += 1
+    r
+
+// Render one concise source badge per factor in COMPACT.
+f_render_chips(table tbl, int row) =>
+    int r = row
+    if ui_profile == "COMPACT"
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rbg, text_size=size.small)
+        table.cell(tbl, 1, r, "SPY " + f_chip_rho(coup_spx_rho, coup_spx_n) + " " + f_chip_sign(coup_spx_sign) + " " + f_chip_dot(coup_spx_stable, coup_spx_rho),
+            text_color=tc, bgcolor=rbg, text_size=size.small)
+        table.cell(tbl, 2, r, "VIX " + f_chip_rho(coup_vix_rho, coup_vix_n) + " " + f_chip_sign(coup_vix_sign) + " " + f_chip_dot(coup_vix_stable, coup_vix_rho),
+            text_color=tc, bgcolor=rbg, text_size=size.small)
+        table.cell(tbl, 3, r, "DXY " + f_chip_rho(coup_dxy_rho, coup_dxy_n) + " " + f_chip_sign(coup_dxy_sign) + " " + f_chip_dot(coup_dxy_stable, coup_dxy_rho),
+            text_color=tc, bgcolor=rbg, text_size=size.small)
+        table.cell(tbl, 4, r, "US10Y " + f_chip_rho(coup_us10y_rho, coup_us10y_n) + " " + f_chip_sign(coup_us10y_sign) + " " + f_chip_dot(coup_us10y_stable, coup_us10y_rho),
+            text_color=tc, bgcolor=rbg, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_chip_spy)
+        table.cell_set_tooltip(tbl, 2, r, tp_chip_vix)
+        table.cell_set_tooltip(tbl, 3, r, tp_chip_dxy)
+        table.cell_set_tooltip(tbl, 4, r, tp_chip_us10y)
+        r += 1
+    r
+
+
+f_render_identity(table tbl, int row, string prof_tag, string tf_lbl) =>
+    int r = row
+    table.merge_cells(tbl, 0, r, 4, r)
+    table.cell(tbl, 0, r, "TFPS v90 1.3 · " + prof_tag + " · " + tf_lbl,
+        text_color=tc2, bgcolor=hbg, text_size=size.small, text_halign=text.align_center)
+    table.cell_set_tooltip(tbl, 0, r, tp_identity)
+    r += 1
+    r
+
+// Show the computed STATE and IMPULSE readings in STANDARD and RESEARCH.
+f_render_state_impulse(table tbl, int row) =>
+    int r = row
+    if ui_profile != "COMPACT"
+        table.cell(tbl, 0, r, "▌", text_color=state_col, bgcolor=rbg, text_size=size.small)
+        table.cell(tbl, 1, r, "STATE", text_color=tc2, bgcolor=rbg, text_size=size.small)
+        table.cell(tbl, 2, r, st_sym + " " + str.tostring(tfps_state, "0.00") + "  " + st_label,
+            text_color=color.white, bgcolor=state_col, text_size=size.normal)
+        table.merge_cells(tbl, 2, r, 3, r)
+        table.cell(tbl, 4, r, "REL " + str.tostring(reliability, "0") + "/100",
+            text_color=tc, bgcolor=reliability > 70 ? color.new(support_col, 60) : reliability > 40 ? color.new(neutral_col, 60) : color.new(headwind_col, 50), text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_state)
+        table.cell_set_tooltip(tbl, 2, r, tp_state)
+        table.cell_set_tooltip(tbl, 4, r, tp_rel)
+        r += 1
+
+        table.cell(tbl, 0, r, "▌", text_color=impulse_base_col, bgcolor=rba, text_size=size.small)
+        table.cell(tbl, 1, r, "IMPULSE", text_color=tc2, bgcolor=rba, text_size=size.small)
+        table.cell(tbl, 2, r, imp_sym + " " + str.tostring(tfps_impulse, "0.00") + "  " + imp_label,
+            text_color=tc, bgcolor=color.new(impulse_base_col, 70), text_size=size.small)
+        table.merge_cells(tbl, 2, r, 3, r)
+        table.cell(tbl, 4, r, "MOM " + (tfps_accel > 0.01 ? "▲" : tfps_accel < -0.01 ? "▼" : "◆"),
+            text_color=tc, bgcolor=momentum_color, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_impulse)
+        table.cell_set_tooltip(tbl, 2, r, tp_impulse + " | " + impulse_env_label + " · " + str.tostring(impulse_ref_n) + "/" + str.tostring(extreme_lookback) + " prior valid model observations.")
+        table.cell_set_tooltip(tbl, 4, r, tp_impulse)
+        r += 1
+
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rbg, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 4, r)
+        table.cell(tbl, 1, r, f_wrap_text("DIRECTION  " + momentum_state + "  ·  " + (na(momentum_event_ms) ? "—" : str.format_time(momentum_event_ms, "dd MMM HH:mm", "UTC") + " UTC"), thesis_wrap),
+            text_color=tc2, bgcolor=rbg, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_impulse)
+        r += 1
+    r
+// Show the last-event WHY only after the numerical identity check passes.
+f_render_why_thesis(table tbl, int row) =>
+    int r = row
+    if ui_profile != "COMPACT"
+        string why_txt = "awaiting first confirmed event"
+        bool market_closed = macroActivity == "MACRO_ACTIVITY_CLOSED"
+        if market_closed
+            if v156_displayState == "DATA_UNAVAILABLE"
+                why_txt := "feed failure — data expected, missing"
+            else if v156_displayState == "UNKNOWN_CALENDAR"
+                why_txt := "calendar state unknown — closure not confirmed"
+            else
+                why_txt := "markets closed — no new events"
+        else if expl_prev_ready
+            if expl_ok and not na(expl_dstate) and not na(expl_top1_name) and not na(expl_top1_value)
+                string ts_part = na(expl_event_ms) ? "" : " @ " + f_coup_utc(expl_event_ms)
+                string dstate_part = "ΔSTATE " + (expl_dstate >= 0 ? "+" : "") + str.tostring(expl_dstate, "0.000") + ts_part
+                if expl_top1_name == ""
+                    why_txt := dstate_part + "\nMoved by: no dominant driver"
+                else if expl_top2_name == ""
+                    why_txt := dstate_part + "\nMoved by: " + expl_top1_name + " " + f_fmt_contrib(expl_top1_value)
+                else
+                    why_txt := dstate_part + "\nMoved by: " + expl_top1_name + " " + f_fmt_contrib(expl_top1_value) + " · " + expl_top2_name + " " + f_fmt_contrib(expl_top2_value)
+            else
+                why_txt := "explanation unavailable"
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=hbg, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 4, r)
+        table.cell(tbl, 1, r, "WHY: " + why_txt, text_color=tc, bgcolor=hbg, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_why)
+        r += 1
+        if ui_context
+            table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=hbg, text_size=size.small)
+            table.merge_cells(tbl, 1, r, 4, r)
+            table.cell(tbl, 1, r, "THESIS: " + trader_thesis_full, text_color=tc, bgcolor=hbg, text_size=size.small)
+            table.cell_set_tooltip(tbl, 1, r, tp_thesis)
+            r += 1
+    r
+
+// Report feed freshness separately from historical pair coverage.
+f_render_feeds(table tbl, int row) =>
+    int r = row
+    if ui_profile != "COMPACT"
+        string dq_compact = coup_dataquality
+        dq_compact := str.replace(dq_compact, "UNEXPECTED_STALE", "LATE")
+        dq_compact := str.replace(dq_compact, "EXPECTED_STALE", "EXP")
+        dq_compact := str.replace(dq_compact, "NO_DATA", "NA")
+        dq_compact := str.replace(dq_compact, "CURRENT", "OK")
+        dq_compact := str.replace(dq_compact, " cov=0.00", "")
+        dq_compact := str.replace(dq_compact, " cov=1.00", "")
+        dq_compact := str.replace(dq_compact, " gaps=", "g")
+        dq_compact := str.replace(dq_compact, " short=", "s")
+        dq_compact := str.replace(dq_compact, "US10Y:", "10Y")
+        dq_compact := str.replace(dq_compact, "SPY:", "SPY ")
+        dq_compact := str.replace(dq_compact, "VIX:", "VIX ")
+        dq_compact := str.replace(dq_compact, "DXY:", "DXY ")
+        dq_compact := str.replace(dq_compact, " | ", " · ")
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=hbg, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 4, r)
+        table.cell(tbl, 1, r, f_wrap_text("FEEDS  " + dq_compact, thesis_wrap),
+            text_color=tc2, bgcolor=hbg, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_feeds)
+        r += 1
+    r
+
+
+f_render_compact_extra(table tbl, int row) =>
+    int r = row
+    if ui_profile == "COMPACT"
+        table.cell(tbl, 0, r, "▌", text_color=state_col, bgcolor=rbg, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 3, r)
+        table.cell(tbl, 1, r, "STATE " + st_sym + " " + str.tostring(tfps_state, "0.00") + " " + st_label + " · IMP " + imp_sym + " " + str.tostring(tfps_impulse, "0.00") + " " + imp_label,
+            text_color=color.white, bgcolor=state_col, text_size=size.small)
+        table.cell(tbl, 4, r, "REL " + str.tostring(reliability, "0"),
+            text_color=tc, bgcolor=rbg, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_state)
+        table.cell_set_tooltip(tbl, 4, r, tp_rel)
+        r += 1
+        string quality_flag = macroActivity == "MACRO_ACTIVITY_ACTIVE" ? "FEEDS OK" : macroActivity == "MACRO_ACTIVITY_PARTIAL" ? "FEEDS PARTIAL" : macroActivity == "MACRO_ACTIVITY_LOW" ? "FEEDS LOW" : v156_displayState == "DATA_UNAVAILABLE" ? "⚠ FEED FAILURE" : v156_displayState == "UNKNOWN_CALENDAR" ? "⚠ CAL UNKN" : "FEEDS CLOSED"
+        if late_factors != ""
+            quality_flag := "⚠ " + late_factors + " late"
+        else if reliability < 40
+            quality_flag := "⚠ data stale"
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rba, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 4, r)
+        table.cell(tbl, 1, r, quality_flag + " · " + confirm_utc, text_color=tc2, bgcolor=rba, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_feeds)
+        r += 1
+    r
+// Show source contribution, weight, freshness and pair statistics in RESEARCH.
+f_render_factor_detail(table tbl, int row) =>
+    int r = row
+    if ui_profile == "RESEARCH"
+        if ui_factor_detail
+            table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=hbg, text_size=size.small)
+            table.cell(tbl, 1, r, "FACTOR / EV", text_color=tc2, bgcolor=hbg, text_size=size.small)
+            table.cell(tbl, 2, r, "CONTRIB / IMP", text_color=tc2, bgcolor=hbg, text_size=size.small)
+            table.cell(tbl, 3, r, "WEIGHT", text_color=tc2, bgcolor=hbg, text_size=size.small)
+            table.cell(tbl, 4, r, "FRESH / AGE", text_color=tc2, bgcolor=hbg, text_size=size.small)
+            table.cell_set_tooltip(tbl, 1, r, tp_weight)
+            table.cell_set_tooltip(tbl, 2, r, tp_ic)
+            table.cell_set_tooltip(tbl, 3, r, tp_weight)
+            table.cell_set_tooltip(tbl, 4, r, tp_feeds)
+            r += 1
+            table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rbg, text_size=size.small)
+            table.cell(tbl, 1, r, "SPY · " + f_chip_n_text(coup_spx_n), text_color=tc, bgcolor=rbg, text_size=size.small)
+            table.cell_set_tooltip(tbl, 1, r, tp_chip_spy)
+            table.cell(tbl, 2, r, str.tostring(contrib_spx, "0.00") + (contrib_spx >= 0 ? "▲" : "▼") + " / " + (na(ic_spx) ? "—" : str.tostring(ic_spx, "0.00")), text_color=tc, bgcolor=rbg, text_size=size.small)
+            table.cell(tbl, 3, r, str.tostring(wfs * 100, "0") + "%", text_color=tc, bgcolor=rbg, text_size=size.small)
+            table.cell(tbl, 4, r, spy_fresh + " " + (SPY_sourceAgeMin >= 0 ? str.tostring(SPY_sourceAgeMin) + "m" : "??"), text_color=tc, bgcolor=fresh_col(spy_fresh), text_size=size.small)
+            table.cell_set_tooltip(tbl, 2, r, tp_ic)
+            table.cell_set_tooltip(tbl, 3, r, tp_weight)
+            table.cell_set_tooltip(tbl, 4, r, tp_feeds)
+            r += 1
+            table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rba, text_size=size.small)
+            table.cell(tbl, 1, r, "VIX · " + f_chip_n_text(coup_vix_n), text_color=tc, bgcolor=rba, text_size=size.small)
+            table.cell_set_tooltip(tbl, 1, r, tp_chip_vix)
+            table.cell(tbl, 2, r, str.tostring(contrib_vix, "0.00") + (contrib_vix >= 0 ? "▲" : "▼") + " / " + (na(ic_vix) ? "—" : str.tostring(ic_vix, "0.00")), text_color=tc, bgcolor=rba, text_size=size.small)
+            table.cell(tbl, 3, r, str.tostring(wfv * 100, "0") + "%", text_color=tc, bgcolor=rba, text_size=size.small)
+            table.cell(tbl, 4, r, vix_fresh + " " + (VIX_sourceAgeMin >= 0 ? str.tostring(VIX_sourceAgeMin) + "m" : "??"), text_color=tc, bgcolor=fresh_col(vix_fresh), text_size=size.small)
+            table.cell_set_tooltip(tbl, 2, r, tp_ic)
+            table.cell_set_tooltip(tbl, 3, r, tp_weight)
+            table.cell_set_tooltip(tbl, 4, r, tp_feeds)
+            r += 1
+            table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rbg, text_size=size.small)
+            table.cell(tbl, 1, r, "DXY · " + f_chip_n_text(coup_dxy_n), text_color=tc, bgcolor=rbg, text_size=size.small)
+            table.cell_set_tooltip(tbl, 1, r, tp_chip_dxy)
+            table.cell(tbl, 2, r, str.tostring(contrib_dxy, "0.00") + (contrib_dxy >= 0 ? "▲" : "▼") + " / " + (na(ic_dxy) ? "—" : str.tostring(ic_dxy, "0.00")), text_color=tc, bgcolor=rbg, text_size=size.small)
+            table.cell(tbl, 3, r, str.tostring(wfd * 100, "0") + "%", text_color=tc, bgcolor=rbg, text_size=size.small)
+            table.cell(tbl, 4, r, dxy_fresh + " " + (DXY_sourceAgeMin >= 0 ? str.tostring(DXY_sourceAgeMin) + "m" : "??"), text_color=tc, bgcolor=fresh_col(dxy_fresh), text_size=size.small)
+            table.cell_set_tooltip(tbl, 2, r, tp_ic)
+            table.cell_set_tooltip(tbl, 3, r, tp_weight)
+            table.cell_set_tooltip(tbl, 4, r, tp_feeds)
+            r += 1
+            table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rba, text_size=size.small)
+            table.cell(tbl, 1, r, "US10Y · " + f_chip_n_text(coup_us10y_n), text_color=tc, bgcolor=rba, text_size=size.small)
+            table.cell_set_tooltip(tbl, 1, r, tp_chip_us10y)
+            table.cell(tbl, 2, r, str.tostring(contrib_us10y, "0.00") + (contrib_us10y >= 0 ? "▲" : "▼") + " / " + (na(ic_us10y) ? "—" : str.tostring(ic_us10y, "0.00")), text_color=tc, bgcolor=rba, text_size=size.small)
+            table.cell(tbl, 3, r, str.tostring(wfu * 100, "0") + "%", text_color=tc, bgcolor=rba, text_size=size.small)
+            table.cell(tbl, 4, r, us10y_fresh + " " + (US10Y_sourceAgeMin >= 0 ? str.tostring(US10Y_sourceAgeMin) + "m" : "??"), text_color=tc, bgcolor=fresh_col(us10y_fresh), text_size=size.small)
+            table.cell_set_tooltip(tbl, 2, r, tp_ic)
+            table.cell_set_tooltip(tbl, 3, r, tp_weight)
+            table.cell_set_tooltip(tbl, 4, r, tp_feeds)
+            r += 1
+    r
+
+// Show factor rho, sign and split-window stability in the coupling matrix.
+f_render_research_extras(table tbl, int row) =>
+    int r = row
+    if ui_profile == "RESEARCH"
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=hbg, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 4, r)
+        table.cell(tbl, 1, r, f_wrap_text("COUPLING  ·  A_signed " + (na(coup_A_signed) ? "—" : str.tostring(coup_A_signed, "0.00")) + " · K_conf " + str.tostring(coup_K_conflicts), thesis_wrap),
+            text_color=tc2, bgcolor=hbg, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_leadership)
+        r += 1
+
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rbg, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 4, r)
+        table.cell(tbl, 1, r, f_wrap_text("HORIZON · IC 1b/4b/8b: " + (na(ic1) ? "—" : str.tostring(ic1, "0.00")) + " / " + (na(ic4) ? "—" : str.tostring(ic4, "0.00")) + " / " + (na(ic8) ? "—" : str.tostring(ic8, "0.00")) + " · " + horizon_status, thesis_wrap),
+            text_color=tc2, bgcolor=rbg, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_ic)
+        r += 1
+
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rba, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 4, r)
+        table.cell(tbl, 1, r, f_wrap_text("REL  sess " + str.tostring(reliability_session, "0") + " / legacy " + str.tostring(reliability_legacy, "0") + " / Δ " + str.tostring(reliabilityDelta, "0.0") + "  ·  " + (macroActivity == "MACRO_ACTIVITY_ACTIVE" ? "MACRO ACTIVE" : macroActivity == "MACRO_ACTIVITY_PARTIAL" ? "MACRO PARTIAL" : macroActivity == "MACRO_ACTIVITY_LOW" ? "MACRO LOW" : "MACRO CLOSED") + (exhaustion_from_support ? "  ·  ⚠ EXH-S" : "") + (exhaustion_from_headwind ? "  ·  ⚠ EXH-H" : ""), thesis_wrap),
+            text_color=tc2, bgcolor=rba, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, tp_rel)
+        r += 1
+
+        // Display observed hourly-grid offsets. Exact BTC endpoints permit pairing
+        // across different session grids.
+        table.cell(tbl, 0, r, "▌", text_color=accent, bgcolor=rbg, text_size=size.small)
+        table.merge_cells(tbl, 1, r, 4, r)
+        table.cell(tbl, 1, r, f_wrap_text("GRID · SPY " + coup_grid_sp + "(" + coup_off_min_sp + ") · VIX " + coup_grid_vx + "(" + coup_off_min_vx + ") · DXY " + coup_grid_dx + "(" + coup_off_min_dx + ") · US10Y " + coup_grid_uy + "(" + coup_off_min_uy + ")", thesis_wrap),
+            text_color=tc2, bgcolor=rbg, text_size=size.small)
+        table.cell_set_tooltip(tbl, 1, r, "Grid alignment of each factor's 1h bars against BTC's 24/7 UTC-hour grid, measured from the bar-open offset. Pairs are matched by exact BTC 5m close endpoints over each factor's actual hourly boundaries (no interpolation): a session offset does not by itself prevent pairing, and a pair is excluded only when a required endpoint is missing. GRID_ALIGNED (DXY/US10Y, ~24h UTC-hour grid) reaches the pair window. The offset in minutes is the latest measured bar-open difference. Diagnostic only — it changes no coupling statistic.")
+        r += 1
+
+    r
+
+f_render_footer(table tbl, int row) =>
+    int r = row
+    table.merge_cells(tbl, 0, r, 4, r)
+    table.cell(tbl, 0, r, f_wrap_text("TFPSv90 | ©2026 ayana.ai@proton.me | " + str.format_time(time_close, "dd.MM.yyyy HH:mm"), thesis_wrap),
+        text_color=color.new(color.gray, 45), bgcolor=hbg, text_size=size.small, text_halign=text.align_center)
+    table.cell_set_tooltip(tbl, 0, r, tp_footer)
+    r
+
+// Render the complete dashboard on the last chart bar, independently of the model.
+if barstate.islast
+    table.clear(tbl, 0, 0, 4, tbl_rows - 1)
+    string prof_tag = ui_profile == "COMPACT" ? "COMPACT" : ui_profile == "STANDARD" ? "STANDARD" : "RESEARCH"
+    string tf_lbl = follow_chart_tf ? "CHART " + timeframe.period : "FIXED " + model_tf
+    int row = 0
+    row := f_render_identity(tbl, row, prof_tag, tf_lbl)
+    row := f_render_coupling_header(tbl, row)
+    row := f_render_chips(tbl, row)
+    row := f_render_state_impulse(tbl, row)
+    row := f_render_why_thesis(tbl, row)
+    row := f_render_feeds(tbl, row)
+    row := f_render_compact_extra(tbl, row)
+    row := f_render_factor_detail(tbl, row)
+    row := f_render_research_extras(tbl, row)
+    row := f_render_footer(tbl, row)
+
+
+// -----------------------------------------------------------------------------
+// TFPS | TradFi Pressure Score
+// Developed by Jorge Steffen | ayana aiLab | ayana.ai@proton.me
+// Copyright (c) 2026 Jorge Steffen | SPDX-License-Identifier: Apache-2.0
+//
+// For research, education and market analysis. Observed macro conditions and
+// historical associations depend on the selected feeds and their sessions.
+// Realtime observations may differ from subsequently reconstructed history.
+// Trading involves substantial risk; past observations cannot guarantee future
+// performance. TFPS does not provide investment advice or trade recommendations.
+// -----------------------------------------------------------------------------

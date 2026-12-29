@@ -1,0 +1,40 @@
+# .gitattributes — line-ending and normalization policy for TFPS
+#
+# The canonical Pine source is stored with LF line endings (as supplied by
+# the author). All text files are normalized to LF on commit.
+
+# Default: auto-detect text, normalize to LF on commit, LF on checkout
+* text=auto eol=lf
+
+# Canonical Pine source — byte-locked, LF, no normalization drift
+*.pine text eol=lf
+
+# Python
+*.py text eol=lf
+
+# Markdown / docs
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.cff text eol=lf
+*.csv text eol=lf
+
+# License / legal — exact text, LF
+LICENSE text eol=lf
+NOTICE text eol=lf
+
+# Binary assets (illustrated handbook screenshots) — no normalization
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+
+# Handbook diagram sources (SVG text) — LF
+*.svg text eol=lf
+
+# Synthetic data fixtures — text, LF
+tests/fixtures/*.json text eol=lf
+tests/fixtures/*.csv text eol=lf
+examples/synthetic_data/*.csv text eol=lf

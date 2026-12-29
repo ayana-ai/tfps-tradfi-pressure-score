@@ -1,0 +1,59 @@
+# pyproject.toml — TFPS TradFi Pressure Score
+#
+# Python packaging metadata for the reproducible validation/test tooling
+# that accompanies the Pine indicator source. The indicator itself is Pine
+# Script v6 (TradingView); the Python tooling provides offline, deterministic
+# validation tests (golden oracle, parity, WHY identity, publication safety).
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tfps-tradfi-pressure-score"
+version = "1.3.0"
+description = "Reproducible validation and research tooling for the TFPS (TradFi Pressure Score) Pine v6 indicator."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "Jorge Steffen", email = "ayana.ai@proton.me" },
+]
+maintainers = [
+    { name = "ayana aiLab" },
+]
+keywords = [
+    "tradingview",
+    "pine-script",
+    "bitcoin",
+    "macro",
+    "coupling",
+    "indicator",
+    "reproducible-research",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[tool.setuptools]
+# The Python package lives under tests/ and scripts/; no installable package
+# is required for the validation tooling (scripts are run directly).
+packages = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "validation"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+# importlib mode: allows duplicate test basenames across tests/ and validation/
+# (e.g. test_why_identity.py, test_coupling.py) without import-file-mismatch errors.
+addopts = "-ra -q --import-mode=importlib"

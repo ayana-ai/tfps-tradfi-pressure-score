@@ -1,0 +1,36 @@
+name: Research question
+description: Propose a research question, hypothesis test, or methodology improvement for TFPS.
+title: "[RESEARCH] "
+labels: ["research", "discussion"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for research discussions, hypothesis proposals, and
+        methodology questions. Please describe the hypothesis, data and evidence you would need to evaluate it.
+  - type: textarea
+    id: question
+    attributes:
+      label: Research question or hypothesis
+      description: State it precisely. Distinguish in-sample observation from out-of-sample prediction.
+    validations:
+      required: true
+  - type: dropdown
+    id: topic
+    attributes:
+      label: Topic area
+      options:
+        - "Prior-weight provenance / calibration"
+        - "Historical information coefficient (IC)"
+        - "Leading extrema / lead-lag"
+        - "Coupling methodology"
+        - "WHY decomposition"
+        - "Session / calendar handling"
+        - "Other"
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: Data / methodology considerations
+      description: What data would be needed? Is it legally redistributable? Train/validation separation?

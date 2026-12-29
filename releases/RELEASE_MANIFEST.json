@@ -1,0 +1,77 @@
+{
+  "manifest_version": "1.0-public",
+  "project": "TFPS \u2014 TradFi Pressure Score",
+  "version_label": "TFPS v90 1.3",
+  "code_version": "TFPS v90 1.3",
+  "license": {
+    "spdx": "Apache-2.0",
+    "file": "LICENSE"
+  },
+  "canonical_source": {
+    "path": "src/TFPS_TradFi_Pressure_Score.pine",
+    "sha256": "4b627c0e6b1e5e640b200bf9fbdf6e69e044c445a9b4ff8ae97956db8d9c86bb",
+    "size_bytes": 150228,
+    "lines": 2864,
+    "language": "Pine Script v6 (TradingView)",
+    "version_label": "TFPS v90 1.3 (final; weekend-display fix)"
+  },
+  "verification_scripts": [
+    "scripts/verify_release.py",
+    "scripts/audit_public_files.py",
+    "scripts/reproduce_validation.py"
+  ],
+  "golden_oracle": {
+    "path": "validation/golden_oracle/oracle_time_contract.py",
+    "note": "Independent Python time-contract oracle; synthetic inputs via make_synthetic_oracle_inputs.py. Offline, deterministic."
+  },
+  "test_commands": [
+    "python -m pytest tests/ validation/ -q",
+    "python scripts/verify_release.py",
+    "python scripts/audit_public_files.py"
+  ],
+  "evidence_provenance": "Offline synthetic fixtures, contract tests and independent references; earlier real-chart observations are summarized without vendor exports. The final source compiled and rendered in the author\u2019s manual TradingView check.",
+  "remaining_blocked_tests": [
+    "Complete realtime-to-history value comparison over a live session",
+    "Independent numerical replay of the full final-source timeframe matrix",
+    "Targeted historical weekend replay outside holiday-calendar coverage",
+    "Independent LF-normalized readback of the manually compiled source"
+  ],
+  "publication_eligibility": "Versioned source, documentation and verification package; see the verification report for evidence scope.",
+  "human_approval_requirements": "Public releases are made by the project maintainer.",
+  "publication": {
+    "repository": "https://github.com/ayana-ai/tfps-tradfi-pressure-score",
+    "owner": "ayana-ai",
+    "owner_type": "GitHub User account (verified via GitHub API on 2026-12-29)",
+    "default_branch": "main",
+    "version_tag": "v1.3.0",
+    "public_release_date": "2026-12-29",
+    "known_issues_operator_reported": [
+      "Issue A: TradingView Pine Profiler execution timeout (ordinary realtime operation unaffected)",
+      "Issue B: Bar Replay IMPULSE histogram absent (1h chart, fixed 1h analysis, follow-chart off, 3x speed)"
+    ],
+    "known_issues_disposition": "Accepted by operator for v1.3; tracked as public GitHub issues; targeted reproduction reserved for v1.3.1 maintenance release. No source or mathematical semantics modified."
+  },
+  "verification": {
+    "offline_suite": "python -m pytest tests/ validation/ -q",
+    "source_identity": "python scripts/verify_release.py",
+    "publication_safety": "python scripts/audit_public_files.py",
+    "reproduce": "python scripts/reproduce_validation.py",
+    "pytest_count": 107,
+    "golden_oracle_assertions": 3148
+  },
+  "note": "Offline tooling verifies release identity, synthetic contracts and publication inventory. See validation/VALIDATION_REPORT_1.3.md for TradingView evidence and its scope.",
+  "tradingview_verification": {
+    "status": "AUTHOR_CONFIRMED_COMPILE_AND_RENDER",
+    "date_utc": "2026-12-28",
+    "editor_version_visible": 150,
+    "chart_symbol": "BYBIT:BTCUSDT.P",
+    "chart_timeframe": "60",
+    "analysis_timeframe": "60",
+    "profile": "RESEARCH",
+    "source_sha256_author_confirmed": "4b627c0e6b1e5e640b200bf9fbdf6e69e044c445a9b4ff8ae97956db8d9c86bb",
+    "evidence": "validation/realtime_reload/final-tradingview-render.webp",
+    "evidence_sha256": "da4010b32855fb7c75750ad1cf62cac71b27299b2e5508feddc7dfc28f2ed992",
+    "independent_readback": false,
+    "compiler_warning_count": null
+  }
+}

@@ -1,0 +1,26 @@
+# CITATION.cff — machine-readable citation metadata for TFPS
+# Format: Citation File Format (cff-version 1.2.0)
+cff-version: 1.2.0
+message: >-
+  If you use TFPS (TradFi Pressure Score) in your research or project,
+  please cite it using the metadata from this file.
+title: >-
+  TFPS — TradFi Pressure Score: a macro-pressure context indicator for
+  Bitcoin based on SPY, VIX, DXY and US10Y
+abstract: >-
+  TFPS is a Pine Script v6 TradingView indicator that measures the
+  macroeconomic environment surrounding Bitcoin through four
+  traditional-market indicators. It reports STATE (prevailing balance of
+  macro support and headwinds), IMPULSE (direction and strength of recent
+  changes in macro pressure) and COUPLING (historical co-movement between
+  Bitcoin and traditional markets). TFPS provides quantitative market
+  context; it does not establish predictive alpha or investment advice.
+type: software
+authors:
+  - family-names: Steffen
+    given-names: Jorge
+    affiliation: ayana aiLab
+license: Apache-2.0
+version: "1.3"
+date-released: "2026-12-29"
+repository-code: "https://github.com/ayana-ai/tfps-tradfi-pressure-score"

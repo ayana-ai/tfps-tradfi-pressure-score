@@ -1,0 +1,58 @@
+name: Data feed issue
+description: Report a problem with a TFPS data source feed (SPY, VIX, DXY, US10Y, BTC benchmark).
+title: "[DATA] "
+labels: ["data-feed", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for issues about data freshness, session/closure
+        classification, missing observations, or feed-specific behavior.
+        Do NOT include account credentials or private workspace links.
+  - type: dropdown
+    id: feed
+    attributes:
+      label: Affected feed
+      options:
+        - "AMEX:SPY (Risk Appetite)"
+        - "CBOE:VIX (Market Stress)"
+        - "TVC:DXY (USD Liquidity)"
+        - "TVC:US10Y (Opportunity Cost)"
+        - "CRYPTO:BTCUSD (BTC Reference Feed)"
+        - "Other / multiple"
+    validations:
+      required: true
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: Symptom
+      options:
+        - "Feed shows LATE (unexpectedly stale)"
+        - "Feed shows EXP (expected stale / closed)"
+        - "Feed shows NA (no data)"
+        - "Coupling pair count (n) unexpectedly low"
+        - "Session/closure classification looks wrong"
+        - "Calendar coverage gap"
+    validations:
+      required: true
+  - type: input
+    id: timestamp
+    attributes:
+      label: Approximate UTC time of observation
+      placeholder: e.g. "2026-12-24 14:30 UTC"
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Chart timeframe, model timeframe, whether markets were open/closed, any error text.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Please confirm
+      options:
+        - label: I did not include credentials, tokens, or private links.
+          required: true
+        - label: I understand the hardcoded 2026-2027 calendar is not a comprehensive exchange calendar.
+          required: false

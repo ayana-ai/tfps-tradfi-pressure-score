@@ -1,0 +1,85 @@
+# Local development files and restricted data are kept outside the release.
+# scripts/audit_public_files.py separately checks the public file inventory.
+
+# --- Environment / secrets ---
+.env
+.env.*
+*.env
+!.env.example
+secrets/
+credentials*
+*secret*
+*.pem
+*.key
+!*.key.example
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.p12
+*.pfx
+netrc
+._netrc
+
+# --- Browser / CDP / session dumps ---
+*cdp*
+*cookie*
+*session_dump*
+*devtools*
+browser_dump*
+har/
+*.har
+
+# --- Raw market data (TradingView/exchange feeds are display-only licensed;
+#     Bybit/Binance research data must stay OUTSIDE this repo) ---
+*.csv
+*.parquet
+*.feather
+*.pkl
+*.pickle
+*.db
+*.sqlite
+*.sqlite3
+*.h5
+*.hdf5
+data/raw/
+data/restricted/
+
+# --- Binary archives ---
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.bz2
+*.xz
+*.7z
+*.rar
+*.exe
+*.dll
+*.so
+*.dylib
+*.bin
+
+# --- Mission / internal archives ---
+mission_archive*/
+archives/
+INTERNAL_ONLY*
+*.internal.*
+
+# --- Python / tooling artifacts ---
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+node_modules/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- OS / editor noise ---
+.DS_Store
+Thumbs.db
+*.swp
+*~

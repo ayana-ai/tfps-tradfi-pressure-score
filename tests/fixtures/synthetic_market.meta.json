@@ -1,0 +1,9 @@
+{
+  "_comment": "SYNTHETIC market fixture for TFPS offline validation. Explicitly labeled synthetic — contains NO real vendor market data. Generated deterministically for reproducible tests. Safe for public redistribution.",
+  "label": "SYNTHETIC — NOT REAL MARKET DATA",
+  "seed": 20261224,
+  "description": "Synthetic normalized factor values (x_spx, x_vix, x_dxy, x_us10y) in [-3, +3] and weights (w) for WHY-decomposition and coupling tests. Values are pseudo-random but deterministic (fixed seed).",
+  "factors": ["SPY", "VIX", "DXY", "US10Y"],
+  "n_events": 40,
+  "note": "Each event has previous (p) and current (t) normalized factor values and weights, plus previous/current STATE, for WHY identity testing."
+}

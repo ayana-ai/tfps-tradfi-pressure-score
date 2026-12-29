@@ -1,0 +1,64 @@
+name: Bug report
+description: Report a defect in the TFPS indicator or its validation tooling.
+title: "[BUG] "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please fill in the sections
+        below so the issue can be reproduced. Do NOT include account credentials,
+        API keys, or private chart links.
+  - type: input
+    id: component
+    attributes:
+      label: Affected component
+      description: Pine source, dashboard rendering, coupling engine, validation tooling, docs.
+      placeholder: e.g. "Pine source / COUPLING module"
+    validations:
+      required: true
+  - type: input
+    id: source_version
+    attributes:
+      label: TFPS source version / SHA256
+      description: Which source build did you observe this on?
+      placeholder: e.g. "TFPS v90 1.3 / 4b627c0e"
+    validations:
+      required: true
+  - type: dropdown
+    id: chart_tf
+    attributes:
+      label: Chart timeframe
+      options: ["5m", "15m", "1h", "4h", "1D", "other"]
+    validations:
+      required: true
+  - type: dropdown
+    id: model_tf
+    attributes:
+      label: TFPS model timeframe
+      options: ["Follow chart timeframe", "Fixed 1h (default)", "other fixed"]
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: TradingView / browser environment
+      description: Browser, OS, TradingView plan, and any non-sensitive notes. Do not paste session dumps.
+      placeholder: e.g. "Chrome 130, Windows 11, TradingView Essential"
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Non-sensitive evidence
+      description: Screenshot descriptions, log lines, or reproduction steps. No credentials, no private links.
