@@ -14,8 +14,8 @@ a profile cannot change STATE, IMPULSE, or COUPLING.
 
 ## Identity band
 
-The top band reads: `TFPS v90 1.3 · <PROFILE> · <TF_MODE>`
-(e.g. `TFPS v90 1.3 · STANDARD · FIXED 60`), confirming the active version,
+The top band reads: `TFPS v90 1.3.1 · <PROFILE> · <TF_MODE>`
+(e.g. `TFPS v90 1.3.1 · STANDARD · FIXED 60`), confirming the active version,
 dashboard layout, and analysis-timeframe mode.
 
 ## Coupling header

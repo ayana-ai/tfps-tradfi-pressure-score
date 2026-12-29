@@ -19,7 +19,7 @@ python scripts/audit_public_files.py
 python -m pytest tests/ validation/ -q
 ```
 
-The final public suite contains 107 tests. The direct golden-oracle runner reports 3,148 individual passing assertions (included in the oracle coverage, not additional market experiments).
+The final public suite contains 135 tests. The direct golden-oracle runner reports 3,148 individual passing assertions (included in the oracle coverage, not additional market experiments).
 
 These checks use synthetic inputs and do not require market data or network access after installation. Python tests check the reference implementations and contracts; they are not a Pine compiler.
 

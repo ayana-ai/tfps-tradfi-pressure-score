@@ -34,7 +34,7 @@ The adaptive IMPULSE band appears after enough eligible observations have accumu
 | Read offline | [Standalone HTML handbook](docs/TFPS_Handbook_v1.3_Illustrated_Second_Edition.html) — download the file and open it in your browser |
 | Look something up | [Dashboard reference](docs/DASHBOARD_REFERENCE.md), [Timeframes](docs/TIMEFRAMES_AND_CONFIRMATION.md), [Data sources](docs/DATA_SOURCES.md), [FAQ](docs/FAQ.md) |
 | Understand the mathematics | [Methodology](docs/METHODOLOGY.md) and handbook chapter 10 |
-| Examine the evidence yourself | [Quantitative verification report](validation/VALIDATION_REPORT_1.3.md), [Reproduce the checks](validation/README.md), [Limitations](docs/LIMITATIONS.md) |
+| Examine the evidence yourself | [Quantitative verification report](validation/VALIDATION_REPORT_1.3.1.md), [Reproduce the checks](validation/README.md), [Limitations](docs/LIMITATIONS.md) |
 | Understand the update | [Release notes](releases/RELEASE_NOTES.md) and [Changelog](CHANGELOG.md) |
 | Suggest an improvement | [Contributing](CONTRIBUTING.md) |
 
