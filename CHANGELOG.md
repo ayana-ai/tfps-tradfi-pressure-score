@@ -2,6 +2,18 @@
 
 Significant changes to the TFPS indicator and its verification tools.
 
+## [Unreleased]
+
+### Fixed
+- **CI pin repair (post-v1.3.0, main only).** The `actions/setup-python` pin in
+  `.github/workflows/validation.yml` carried a truncated 39-character SHA
+  (missing one character), so GitHub Actions could not resolve it and every
+  `main` push run failed at job setup. Corrected to the verified v5.3.0 commit
+  SHA `0b93645e9fea7318ecaed2b359559ac225c90a2b` (confirmed via
+  `git ls-remote` against `refs/tags/v5.3.0`). The immutable `v1.3.0` tag is
+  intentionally left unrewritten; the repair rides the next maintenance
+  release. Indicator source, mathematics and release content unchanged.
+
 ## [1.3] — Adaptive range, visual design and calendar handling (2026-12-28)
 
 ### Changed

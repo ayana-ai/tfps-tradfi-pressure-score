@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python (pinned)
-        uses: actions/setup-python@0b93645e9fea7318ecaed2b395595ac225c90a2b # v5.3.0
+        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
           python-version: "3.11"
 
