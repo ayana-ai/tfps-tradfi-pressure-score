@@ -2,17 +2,59 @@
 
 Significant changes to the TFPS indicator and its verification tools.
 
-## [Unreleased]
+## [1.3.1] — Performance & Bar Replay update (2026-12-29)
+
+Maintenance release. No mathematical semantics, default settings or visual
+design changed; STATE, IMPULSE, the adaptive weights, the coupling contract and
+the normalization are identical to v1.3.
+
+### Added
+- **Incremental statistics.** IC and coupling correlation windows keep an
+  incremental five-raw-moment accumulator (`TfpsMoments`) instead of re-scanning
+  the retained sample each bar. Split-window stability reuses the two disjoint
+  half-window accumulators; identical source requests are reused and redundant
+  calendar/time computation is reduced. Accumulators are rebuilt from the
+  retained sample at a bounded rebase interval (`moment_rebase_interval = 256`)
+  to suppress long-run drift, with operation budgets (`qxx/qyy/ops`) bounding
+  cancellation error. An ordered Pearson reference reducer is retained for
+  numerically sensitive windows.
+- **Replay-clock verification.** `tests/unit/test_replay_clock_mirrors.py`
+  (19 mirrors) and `tests/unit/test_incremental_moments_parity.py` (9 parity
+  tests) cover the corrected decision clock and the incremental-Pearson parity
+  claim offline.
+- **v1.3.1 verification report.** `validation/VALIDATION_REPORT_1.3.1.md`
+  separates operator-verified runtime evidence from self-collected offline
+  evidence.
+
+### Changed
+- Release source: TFPS v90 1.3.1, SHA256
+  `f7e89e092a37b48af2da38a774cbd93b90a01b2df7b72023c933f4986b91d1e0`
+  (155,429 bytes, 2,939 lines). The release source is the operator-verified RC4
+  candidate (`6e5122f6…`) minus two version-label lines (LABEL_ONLY_DIFF,
+  −8 bytes); no functional difference.
 
 ### Fixed
-- **CI pin repair (post-v1.3.0, main only).** The `actions/setup-python` pin in
-  `.github/workflows/validation.yml` carried a truncated 39-character SHA
-  (missing one character), so GitHub Actions could not resolve it and every
-  `main` push run failed at job setup. Corrected to the verified v5.3.0 commit
-  SHA `0b93645e9fea7318ecaed2b359559ac225c90a2b` (confirmed via
-  `git ls-remote` against `refs/tags/v5.3.0`). The immutable `v1.3.0` tag is
-  intentionally left unrewritten; the repair rides the next maintenance
-  release. Indicator source, mathematics and release content unchanged.
+- **Bar Replay decision clock (time-semantics correction).** Every confirmed
+  chart bar — including the most recently confirmed, realtime-flagged bar — now
+  evaluates its decision clock at its own `time_close`; wall time (`timenow`) is
+  used only for the still-open live preview. The coupling freshness header uses
+  the same clock. This corrects freshness-driven model events (IMPULSE admission,
+  envelope, extreme/momentum classification, reliability) during Bar Replay,
+  which previously could key off the replay's execution timestamp. Consumed
+  source observations still never manufacture new synthetic impulses; weekend,
+  holiday and data-gap behaviour is unchanged. Resolves operator issue #2.
+- **CI pin repair.** The `actions/setup-python` pin in
+  `.github/workflows/validation.yml` carried a truncated 39-character SHA, so
+  GitHub Actions could not resolve it. Corrected to the verified v5.3.0 commit
+  SHA `0b93645e9fea7318ecaed2b359559ac225c90a2b` (confirmed via `git ls-remote`).
+  The immutable `v1.3.0` tag is left unrewritten.
+
+### Operator-verified (TradingView, 2026-12-29)
+- Pine Profiler total runtime under 5 s (RC3 < 5 s; RC2 5.9 s); re-run successful.
+- Bar Replay tested successfully at 3×–10×; IMPULSE histogram, STATE, adaptive
+  band and Research dashboard observed. Resolves operator issue #1 (Profiler)
+  and issue #2 (Replay histogram) in the tested configuration. These are
+  configuration-specific observations, not universal performance guarantees.
 
 ## [1.3] — Adaptive range, visual design and calendar handling (2026-12-28)
 

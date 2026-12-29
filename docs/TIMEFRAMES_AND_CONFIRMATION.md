@@ -36,6 +36,22 @@ TFPS reads **confirmed** observations only:
   until a valid pair is inserted, preventing a timing mismatch from starving
   the IC history.
 
+## Decision clock and Bar Replay
+
+Each observation is evaluated against a **decision clock**. In v1.3.1 every
+*confirmed* chart bar — including the most recently confirmed bar, such as the
+bar you land on while stepping through Bar Replay — uses its own `time_close`
+as the decision clock. Wall time (`timenow`) is used only for the still-open
+live preview bar. The coupling freshness header uses the same decision clock.
+
+This keeps replayed events independent of the date the replay happens to be run
+on: a confirmed historical bar no longer evaluates its feed freshness against
+the replay's execution timestamp. It is a time-semantics correction, so
+freshness-driven model events (IMPULSE admission, the adaptive band, momentum
+and reliability) follow the bar's own close during replay. Consumed source
+observations still never manufacture new synthetic impulses, and weekend,
+holiday and data-gap behaviour is unchanged.
+
 ## Why confirmation matters (and its limits)
 
 Confirmation guards against acting on incomplete bars. However:

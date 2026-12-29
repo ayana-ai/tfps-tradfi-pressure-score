@@ -1,6 +1,59 @@
-# TFPS v90 1.3 — Release Notes
+# TFPS — Release Notes
 
-**A closer look at the markets around Bitcoin**
+## v1.3.1 — Performance & Bar Replay Update (2026-12-29)
+
+A focused maintenance release. The analytical model, the default settings and
+the visual experience are unchanged from v1.3 — STATE, IMPULSE, the adaptive
+weights, the coupling contract and the normalization are identical.
+
+**What improved**
+
+- **Faster statistical calculations.** The IC and coupling correlation windows
+  now update incrementally: a five-raw-moment accumulator adds each new pair and
+  removes the oldest on eviction, instead of re-scanning the whole retained
+  sample. Split-window stability reuses the two half-window accumulators, and
+  identical source data requests are reused so redundant work is dropped.
+- **Reduced redundant data processing.** Calendar and time computations are
+  shared where the context is identical, and the statistical caches refresh only
+  when their contents actually change.
+- **Corrected Bar Replay time reference.** Every confirmed chart bar — including
+  the most recently confirmed bar during Bar Replay — now evaluates its decision
+  clock at its own bar close. Wall time is used only for the still-open live
+  preview. This is a time-semantics correction: freshness-driven model events
+  (IMPULSE admission, the adaptive band, momentum and reliability) key off the
+  bar's own close during replay, so the **IMPULSE histogram renders correctly in
+  the tested replay configuration**.
+- **Bounded numerical drift.** The incremental accumulators are rebuilt from the
+  retained sample at a fixed interval, and an ordered Pearson reference is
+  retained for numerically sensitive windows, so the optimizations do not change
+  results.
+
+**Operator-observed (TradingView, 2026-12-29)**
+
+With the operator's plan, chart and data set, the Pine Profiler completed in
+under 5 seconds (an earlier candidate measured 5.9 s), and Bar Replay was tested
+successfully at 3×–10× with the IMPULSE histogram, STATE, adaptive band and
+Research dashboard all behaving as expected. These are configuration-specific
+observations, not guarantees across every TradingView account or data history.
+
+| Field | Value |
+|---|---|
+| Version | TFPS v90 1.3.1 |
+| Source | [Pine Script v6](../src/TFPS_TradFi_Pressure_Score.pine) |
+| SHA256 | `f7e89e092a37b48af2da38a774cbd93b90a01b2df7b72023c933f4986b91d1e0` |
+| Size | 155,429 bytes / 2,939 lines |
+| License | Apache-2.0 |
+
+The release source is the operator-verified RC4 candidate minus two
+version-label lines; there is no functional difference. Read the
+[v1.3.1 verification report](../validation/VALIDATION_REPORT_1.3.1.md) for the
+evidence classes and remaining limitations. The two operator-reported v1.3
+issues (Pine Profiler timeout #1, Bar Replay IMPULSE histogram #2) are resolved
+in the tested configuration by this release.
+
+---
+
+## Previous release — v1.3: A closer look at the markets around Bitcoin (2026-12-28)
 
 TFPS began with a question prompted by the growing participation of Wall Street in Bitcoin between 2020 and 2025. The legacy indicator introduced the four-factor view, but simplified market schedules using the NYSE clock. I underestimated how much the differences in those schedules matter when Bitcoin trades continuously, and I owe users of the earlier version an apology.
 

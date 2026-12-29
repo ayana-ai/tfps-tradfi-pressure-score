@@ -16,8 +16,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SOURCE_PATH = os.path.join(REPO_ROOT, "src", "TFPS_TradFi_Pressure_Score.pine")
 
 # Released Pine source. Its hash is independent of documentation revisions.
-CANONICAL_SOURCE_SHA256 = "4b627c0e6b1e5e640b200bf9fbdf6e69e044c445a9b4ff8ae97956db8d9c86bb"
-CANONICAL_SOURCE_SIZE = 150228
+CANONICAL_SOURCE_SHA256 = "f7e89e092a37b48af2da38a774cbd93b90a01b2df7b72023c933f4986b91d1e0"
+CANONICAL_SOURCE_SIZE = 155429
 
 EXPECTED_STRUCTURE = [
     ".gitattributes",
@@ -76,8 +76,11 @@ EXPECTED_STRUCTURE = [
     "tests/unit/test_model_core_mirrors.py",
     "tests/unit/test_temporal_contracts.py",
     "tests/unit/test_why_identity.py",
+    "tests/unit/test_replay_clock_mirrors.py",
+    "tests/unit/test_incremental_moments_parity.py",
     "validation/README.md",
     "validation/VALIDATION_REPORT_1.3.md",
+    "validation/VALIDATION_REPORT_1.3.1.md",
     "validation/coupling_parity/README.md",
     "validation/coupling_parity/sa1_reference/coupling_ref.py",
     "validation/coupling_parity/sa1_reference/fixtures/F1_baseline_konzentriert.json",

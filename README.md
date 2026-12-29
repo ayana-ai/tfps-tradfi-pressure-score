@@ -59,7 +59,7 @@ The source and the deterministic offline checks are included here so that you ca
 
 Developed by **Jorge Steffen** | ayana aiLab, with Qwen4 local and Sol for analysis and testing.
 
-**Public home:** [github.com/ayana-ai/tfps-tradfi-pressure-score](https://github.com/ayana-ai/tfps-tradfi-pressure-score) — the maintained open-source repository of TFPS, owned by the ayana.ai account `ayana-ai` (verified 2026-12-29). Current release: [v1.3.0](https://github.com/ayana-ai/tfps-tradfi-pressure-score/releases/tag/v1.3.0) (2026-12-29).
+**Public home:** [github.com/ayana-ai/tfps-tradfi-pressure-score](https://github.com/ayana-ai/tfps-tradfi-pressure-score) — the maintained open-source repository of TFPS, owned by the ayana.ai account `ayana-ai` (verified 2026-12-29). Current release: [v1.3.1](https://github.com/ayana-ai/tfps-tradfi-pressure-score/releases/tag/v1.3.1) (2026-12-29) — performance and Bar Replay update.
 
 The complete Pine source and accompanying software are available under the [Apache License 2.0](LICENSE). The original TradingView publication uses its existing protected-source format; the code is available here for inspection and reuse.
 

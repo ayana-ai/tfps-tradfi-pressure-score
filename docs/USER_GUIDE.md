@@ -645,7 +645,7 @@ I wanted TFPS to be something you could inspect, question and understand. That i
 | Does TFPS consistently lead BTC extrema? | Causal timestamps, independent targets, baselines, chronological holdout | Still an open research question |
 | Does the indicator confer trading profitability? | Independent strategy evaluation including realistic costs and risk | Not established |
 
-We put the indicator through a substantial set of checks of the model, event timing and numerical accounting, with focused tests of the adaptive band and weekly-closure display. The public verification suite now runs 107 tests, including checks of the release files. After the last display correction, I compiled the final source and saw it running in TradingView on a Bitcoin hourly chart. A targeted historical replay outside the holiday calendar and a full live-to-history comparison remain separate questions. The companion validation material records the configurations and individual checks for anyone who wishes to investigate further.
+We put the indicator through a substantial set of checks of the model, event timing and numerical accounting, with focused tests of the adaptive band and weekly-closure display. The public verification suite now runs 135 tests, including checks of the release files, the corrected Bar Replay decision clock and the incremental-correlation parity that back the v1.3.1 performance work. After the last display correction, I compiled the final source and saw it running in TradingView on a Bitcoin hourly chart, and the operator subsequently verified the v1.3.1 candidate under the Pine Profiler and in Bar Replay. A targeted historical replay outside the holiday calendar and a full live-to-history comparison remain separate questions. The companion validation material records the configurations and individual checks for anyone who wishes to investigate further.
 
 One particularly instructive result deserves a mention. An early study of whether TFPS might lead BTC extrema looked encouraging at first. On closer examination, the target definition counted the existence of extrema too easily, and the reconstructed signal incorporated future benchmark information. We discarded that result. A fresh study needs independently defined BTC swing events, chronological splits, plausible baselines, uncertainty intervals and a held-out evaluation. Whether TFPS consistently leads BTC extrema remains an open question.
 
@@ -673,6 +673,12 @@ The chart is what you see and trade or observe. The reference feed supplies the 
 
 **Why do the numbers differ after a reload or timeframe change?**  
 Check the effective sources, available history, model/price timeframe, confirmation timestamps and whether a previous event was reconstructed differently. The indicator uses completed source observations, but full live-to-history equality is still an open verification scope.
+
+**Does the IMPULSE histogram work in Bar Replay?**  
+From v1.3.1, yes, in the tested configuration. Every confirmed bar — including the most recently confirmed bar while stepping through a replay — now evaluates its decision clock at its own bar close instead of the replay's wall clock, so freshness-driven events (and the IMPULSE histogram) behave as they do in normal history. The operator verified Bar Replay at 3×–10× with the histogram, STATE, adaptive band and Research dashboard all rendering. This is a configuration-specific observation; replay behaviour can still depend on your plan, chart and available data history.
+
+**Why is the Pine Profiler faster now, and is the speed guaranteed?**  
+v1.3.1 updates the IC and coupling correlations incrementally and reuses identical data requests, which removed the main per-bar re-scans. On the operator's account the profiler completed in under five seconds. That is a measurement on one plan, chart and data set, not a guarantee across every TradingView account or configuration.
 
 **Can I use TFPS for ETH, gold or the Nasdaq?**  
 The existing four orientations and reference are designed for Bitcoin. Different assets are interesting research possibilities, but they need their own factor selection, economic orientations and empirical validation. Replacing tickers alone does not establish a new model.

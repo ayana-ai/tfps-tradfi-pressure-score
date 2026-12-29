@@ -7,7 +7,7 @@ indicator(
     max_labels_count=500
 )
 // -----------------------------------------------------------------------------
-// TFPS v90 1.3 | TradFi Pressure Score
+// TFPS v90 1.3.1 | TradFi Pressure Score
 // Developed by Jorge Steffen | ayana aiLab (with Qwen4 local and Sol for analysis and testing)
 // Copyright (c) 2026 Jorge Steffen
 // SPDX-License-Identifier: Apache-2.0
@@ -41,54 +41,196 @@ f_tanh(float x) =>
     float e2x = math.exp(2.0 * clamped)
     (e2x - 1.0) / (e2x + 1.0)
 
-// Information coefficient (IC): Pearson correlation of a stored signal with
-// its later BTC return. Read the latest [signal, return] pairs with sufficient
-// sample size and nonzero variance. This is an in-sample association.
-f_compute_ic(float[] pairs, int max_pairs) =>
-    int n = array.size(pairs)
-    int total_pairs = n / 2
-    int lim = math.min(total_pairs, max_pairs)
-    int start_pair = total_pairs - lim
-    float sum_s = 0.0
-    float sum_r = 0.0
-    float sum_ss = 0.0
-    float sum_rr = 0.0
-    float sum_sr = 0.0
-    int cnt = 0
+// Ordered Pearson reference; retained for numerically sensitive windows.
+f_rho_ordered(float[] pairs, int first, int lim, int minimum) =>
+    float sx = 0.0
+    float sy = 0.0
+    float sxx = 0.0
+    float syy = 0.0
+    float sxy = 0.0
+    int n = 0
     if lim > 0
-        for i = start_pair to total_pairs - 1
-            float s = array.get(pairs, 2 * i)
-            float r = array.get(pairs, 2 * i + 1)
-            if not na(s) and not na(r)
-                sum_s += s
-                sum_r += r
-                sum_ss += s * s
-                sum_rr += r * r
-                sum_sr += s * r
-                cnt += 1
-    float result = na
-    if lim >= 20 and cnt >= 20
-        float ms = sum_s / cnt
-        float mr = sum_r / cnt
-        float cov = sum_sr / cnt - ms * mr
-        float vs = sum_ss / cnt - ms * ms
-        float vr = sum_rr / cnt - mr * mr
-        if vs > 1e-10 and vr > 1e-10
-            result := cov / math.sqrt(vs * vr)
-    result
+        for i = first to first + lim - 1
+            float x = array.get(pairs, 2 * i)
+            float y = array.get(pairs, 2 * i + 1)
+            if not na(x) and not na(y)
+                sx += x
+                sy += y
+                sxx += x * x
+                syy += y * y
+                sxy += x * y
+                n += 1
+    float rho = na
+    if lim >= minimum and n >= minimum
+        float mx = sx / n
+        float my = sy / n
+        float cov = sxy / n - mx * my
+        float vx = sxx / n - mx * mx
+        float vy = syy / n - my * my
+        if vx > 1e-10 and vy > 1e-10
+            rho := cov / math.sqrt(vx * vy)
+    [rho, n]
 
-// Count usable pairs within the same rolling window as the IC estimate.
-f_count_valid(float[] pairs, int max_pairs) =>
-    int n = array.size(pairs)
-    int total_pairs = n / 2
-    int lim = math.min(total_pairs, max_pairs)
-    int start_pair = total_pairs - lim
-    int cnt = 0
-    if lim > 0
-        for i = start_pair to total_pairs - 1
-            if not na(array.get(pairs, 2 * i)) and not na(array.get(pairs, 2 * i + 1))
-                cnt += 1
-    cnt
+// Pearson correlation uses the same five raw moments throughout. Retain the
+// ordered reference reducer above for numerically sensitive windows.
+// Each cache owns independent, rollback-aware moments; no intrabar persistence.
+const bool rolling_moments = true
+const int moment_rebase_interval = 256
+
+type TfpsMoments
+    float sx = 0.0
+    float sy = 0.0
+    float sxx = 0.0
+    float syy = 0.0
+    float sxy = 0.0
+    int count = 0
+    // Sum of squared magnitudes of all additions and removals since rebasing.
+    // These nonnegative budgets bound cancellation and accumulated error.
+    float qxx = 0.0
+    float qyy = 0.0
+    int ops = 0
+
+f_moment_reset(TfpsMoments m) =>
+    m.sx := 0.0
+    m.sy := 0.0
+    m.sxx := 0.0
+    m.syy := 0.0
+    m.sxy := 0.0
+    m.count := 0
+    m.qxx := 0.0
+    m.qyy := 0.0
+    m.ops := 0
+
+f_moment_update(TfpsMoments m, float x, float y, int direction) =>
+    if not na(x) and not na(y)
+        float xx = x * x
+        float yy = y * y
+        m.sx += direction * x
+        m.sy += direction * y
+        m.sxx += direction * xx
+        m.syy += direction * yy
+        m.sxy += direction * (x * y)
+        m.count += direction
+        m.qxx += xx
+        m.qyy += yy
+        m.ops += 1
+
+// Query one accumulator or the union of two disjoint half-windows. Use the
+// original variance test and reference order if rounding could affect it.
+// Error scales with the observed squared magnitudes, not an absolute
+// covariance floor that unnecessarily penalizes small-return instruments.
+f_rolling_range(float[] pairs, int first, int lim, int minimum, TfpsMoments a, TfpsMoments b, bool joined) =>
+    int n = a.count + (joined ? b.count : 0)
+    float rho = na
+    bool use_ordered = not rolling_moments
+    if lim >= minimum and n >= minimum and not use_ordered
+        float mx = (a.sx + (joined ? b.sx : 0.0)) / n
+        float my = (a.sy + (joined ? b.sy : 0.0)) / n
+        float exx = (a.sxx + (joined ? b.sxx : 0.0)) / n
+        float eyy = (a.syy + (joined ? b.syy : 0.0)) / n
+        float exy = (a.sxy + (joined ? b.sxy : 0.0)) / n
+        float vx = exx - mx * mx
+        float vy = eyy - my * my
+        float cov = exy - mx * my
+        int ops = a.ops + (joined ? b.ops : 0)
+        float qx = (a.qxx + (joined ? b.qxx : 0.0)) / n
+        float qy = (a.qyy + (joined ? b.qyy : 0.0)) / n
+        // Cauchy-Schwarz bounds the magnitudes of the signed sums. The
+        // operation budget includes the ordered reference and moment products.
+        float eps = 32.0 * (ops + lim + 4) * 2.220446049250313e-16
+        float mean_x = eps * math.sqrt(ops * qx / n)
+        float mean_y = eps * math.sqrt(ops * qy / n)
+        float ex = eps * (qx + mx * mx) + 2.0 * math.abs(mx) * mean_x + mean_x * mean_x
+        float ey = eps * (qy + my * my) + 2.0 * math.abs(my) * mean_y + mean_y * mean_y
+        // Pine float comparisons round to nine fractional digits. Keep a
+        // margin around the variance boundary and sensitive rho decisions.
+        if math.abs(vx - 1e-10) <= ex + 1e-9 or math.abs(vy - 1e-10) <= ey + 1e-9
+            use_ordered := true
+        else if vx > 1e-10 and vy > 1e-10
+            float denom = math.sqrt(vx * vy)
+            rho := cov / denom
+            float ar = math.abs(rho)
+            float ec = eps * (math.sqrt(qx * qy) + math.abs(mx * my)) + math.abs(mx) * mean_y + math.abs(my) * mean_x + mean_x * mean_y
+            float err = ec / denom + ar * (ex / vx + ey / vy)
+            float margin = err + 1e-8
+            if err > 1e-7 or ar <= margin or math.abs(ar - 0.1) <= margin or math.abs(ar - 0.2) <= margin or math.abs(ar - 0.5) <= margin
+                use_ordered := true
+    if use_ordered
+        [ref_rho, ref_n] = f_rho_ordered(pairs, first, lim, minimum)
+        rho := ref_rho
+        n := ref_n
+    [rho, n]
+
+// Add the new pair once, remove the oldest when full, and move only the
+// midpoint pair between disjoint halves. Explicitly rebuild these sums from
+// the retained sample at bounded intervals; this prevents long-lived drift.
+// The caller has already appended (and, where necessary, evicted) its raw pair.
+f_stats_cached(float[] pairs, int cap, bool changed, int minimum, bool split) =>
+    var TfpsMoments left = TfpsMoments.new()
+    var TfpsMoments right = TfpsMoments.new()
+    var int old_n = 0
+    var int since_rebase = 0
+    var float head_x = na
+    var float head_y = na
+    var float rho = na
+    var int count = 0
+    var float r1 = na
+    var float r2 = na
+    if changed
+        int total = array.size(pairs) / 2
+        int n = math.min(cap, total)
+        int first = total - n
+        int half = n / 2
+        int old_half = old_n / 2
+        bool use_halves = split and cap >= 60
+        float x = array.get(pairs, 2 * total - 2)
+        float y = array.get(pairs, 2 * total - 1)
+        if since_rebase >= moment_rebase_interval or n != math.min(cap, old_n + 1)
+            f_moment_reset(left)
+            f_moment_reset(right)
+            if n > 0
+                for j = 0 to n - 1
+                    int k = 2 * (first + j)
+                    TfpsMoments dest = use_halves and j >= half ? right : left
+                    f_moment_update(dest, array.get(pairs, k), array.get(pairs, k + 1), 1)
+            since_rebase := 0
+        else
+            if old_n == cap
+                f_moment_update(left, head_x, head_y, -1)
+            if use_halves
+                f_moment_update(right, x, y, 1)
+                if old_n == cap or half > old_half
+                    int k = 2 * (first + half - 1)
+                    float mx = array.get(pairs, k)
+                    float my = array.get(pairs, k + 1)
+                    f_moment_update(right, mx, my, -1)
+                    f_moment_update(left, mx, my, 1)
+            else
+                f_moment_update(left, x, y, 1)
+            since_rebase += 1
+        head_x := array.get(pairs, 2 * first)
+        head_y := array.get(pairs, 2 * first + 1)
+        old_n := n
+        [next_rho, next_count] = f_rolling_range(pairs, first, n, minimum, left, right, use_halves)
+        rho := next_rho
+        count := next_count
+        r1 := na
+        r2 := na
+        if use_halves and n >= 60
+            [ha, na_count] = f_rolling_range(pairs, first, half, 2, left, right, false)
+            [hb, nb_count] = f_rolling_range(pairs, first + half, n - half, 2, right, left, false)
+            r1 := ha
+            r2 := hb
+            if not na(r1) and not na(r2) and math.abs(math.abs(r1 - r2) - 0.35) <= 1e-6
+                [ra, ca] = f_rho_ordered(pairs, first, half, 2)
+                [rb, cb] = f_rho_ordered(pairs, first + half, n - half, 2)
+                r1 := ra
+                r2 := rb
+    [rho, count, r1, r2]
+
+f_ic_cached(float[] pairs, int max_pairs, bool changed) =>
+    [rho, count, r1, r2] = f_stats_cached(pairs, max_pairs, changed, 20, false)
+    [rho, count]
 
 // Wrap dashboard text at word boundaries without changing model values.
 f_wrap_text(string txt, int max_chars) =>
@@ -108,13 +250,13 @@ f_wrap_text(string txt, int max_chars) =>
 
 // 02 / Confirmed source observations
 // Return the last completed source bar's price, timestamps, SMA20, and
-// rolling quartiles for log distance from SMA20 and log return (11 fields).
+// rolling quartiles for log distance from SMA20 and log return, plus prior-bar coupling fields.
 // Calculate returns in the source timeframe to preserve their time unit.
 f_factor_bundle() =>
     float _sma20 = ta.sma(close, 20)
     float _state_raw = math.log(close / _sma20)
     float _impulse_raw = math.log(close / close[1])
-    [close[1], time[1], time_close[1], _sma20[1], ta.percentile_linear_interpolation(_state_raw, 50, 25.0)[1], ta.percentile_linear_interpolation(_state_raw, 50, 50.0)[1], ta.percentile_linear_interpolation(_state_raw, 50, 75.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 25.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 50.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 75.0)[1], _impulse_raw[1]]
+    [close[1], time[1], time_close[1], _sma20[1], ta.percentile_linear_interpolation(_state_raw, 50, 25.0)[1], ta.percentile_linear_interpolation(_state_raw, 50, 50.0)[1], ta.percentile_linear_interpolation(_state_raw, 50, 75.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 25.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 50.0)[1], ta.percentile_linear_interpolation(_impulse_raw, 50, 75.0)[1], _impulse_raw[1], close[2], time[2], time_close[2]]
 
 // 03 / User settings and timeframes
 // Model inputs determine the analysis horizon, feeds and weights.
@@ -188,16 +330,16 @@ bool can_update = is_model_bar and barstate.isconfirmed
 // 05 / Source requests
 // Request the same tuple from each source. The [1] offsets select completed
 // bars in the requested timeframe rather than the forming source candle.
-[spx_cf, spx_tc, spx_tcc, spx_sma, spx_sq25, spx_sq50, spx_sq75, spx_iq25, spx_iq50, spx_iq75, spx_ir_raw] = request.security(
+[spx_cf, spx_tc, spx_tcc, spx_sma, spx_sq25, spx_sq50, spx_sq75, spx_iq25, spx_iq50, spx_iq75, spx_ir_raw, spx_c2_confirmed, spx_t2_confirmed, spx_tcc2_confirmed] = request.security(
     spx_ticker, model_tf, f_factor_bundle())
 
-[vix_cf, vix_tc, vix_tcc, vix_sma, vix_sq25, vix_sq50, vix_sq75, vix_iq25, vix_iq50, vix_iq75, vix_ir_raw] = request.security(
+[vix_cf, vix_tc, vix_tcc, vix_sma, vix_sq25, vix_sq50, vix_sq75, vix_iq25, vix_iq50, vix_iq75, vix_ir_raw, vix_c2_confirmed, vix_t2_confirmed, vix_tcc2_confirmed] = request.security(
     vix_ticker, model_tf, f_factor_bundle())
 
-[dxy_cf, dxy_tc, dxy_tcc, dxy_sma, dxy_sq25, dxy_sq50, dxy_sq75, dxy_iq25, dxy_iq50, dxy_iq75, dxy_ir_raw] = request.security(
+[dxy_cf, dxy_tc, dxy_tcc, dxy_sma, dxy_sq25, dxy_sq50, dxy_sq75, dxy_iq25, dxy_iq50, dxy_iq75, dxy_ir_raw, dxy_c2_confirmed, dxy_t2_confirmed, dxy_tcc2_confirmed] = request.security(
     dxy_ticker, model_tf, f_factor_bundle())
 
-[us10y_cf, us10y_tc, us10y_tcc, us10y_sma, us10y_sq25, us10y_sq50, us10y_sq75, us10y_iq25, us10y_iq50, us10y_iq75, us10y_ir_raw] = request.security(
+[us10y_cf, us10y_tc, us10y_tcc, us10y_sma, us10y_sq25, us10y_sq50, us10y_sq75, us10y_iq25, us10y_iq50, us10y_iq75, us10y_ir_raw, us10y_c2_confirmed, us10y_t2_confirmed, us10y_tcc2_confirmed] = request.security(
     us10y_ticker, model_tf, f_factor_bundle())
 
 // Detect new source observations by their own timestamps, independently of other feeds.
@@ -448,87 +590,39 @@ bool   us10y_publishes_preopen = false
 bool   us10y_publishes_active = true
 bool   us10y_publishes_postclose = false
 
-// Use the historical bar close as the decision clock in history and wall time live.
-float decisionClock = na
-string decisionClockMode = "HISTORICAL_BAR_CLOSE"
-if barstate.isconfirmed and not barstate.islast
-    decisionClock := float(time_close)
-    decisionClockMode := "HISTORICAL_BAR_CLOSE"
-else if barstate.isrealtime
-    decisionClock := float(timenow)
-    decisionClockMode := "REALTIME_WALL_CLOCK"
-else
-    decisionClock := float(time_close)
-    decisionClockMode := "HISTORICAL_BAR_CLOSE"
+// Evaluate completed observations at their own bar close, including the
+// most recently confirmed bar. Wall time is only for the open live preview.
+// This keeps replayed events independent of the date the replay is run.
+bool use_live_clock = barstate.isrealtime and not barstate.isconfirmed
+float decisionClock = float(use_live_clock ? timenow : time_close)
+string decisionClockMode = use_live_clock ? "REALTIME_WALL_CLOCK" : barstate.isrealtime ? "CONFIRMED_BAR_CLOSE" : "HISTORICAL_BAR_CLOSE"
 
 string HOLIDAY_CALENDAR_STATUS = f_calendar_status_label(int(decisionClock))
 
 
-// Classify the decision time using the calendar and each source's session profile.
-int cur_hour_spy = na
-int cur_min_spy = na
-int spy_dow = na
-if not na(decisionClock)
-    int dt_spy = int(decisionClock)
-    cur_hour_spy := hour(int(dt_spy), "America/New_York")
-    cur_min_spy := minute(int(dt_spy), "America/New_York")
-    spy_dow := dayofweek(int(dt_spy), "America/New_York")
+// Classify a single New York decision clock, then apply the individual
+// publication profiles. Share the calendar result across all four feeds.
+int decision_ms = int(decisionClock)
+int decision_dow = dayofweek(decision_ms, "America/New_York")
+int decision_lm = hour(decision_ms, "America/New_York") * 60 + minute(decision_ms, "America/New_York")
+bool decision_weekend = decision_dow == dayofweek.saturday or decision_dow == dayofweek.sunday
+bool decision_holiday = f_is_market_holiday(decision_ms)
+int decision_close_min = not decision_holiday and f_is_nyse_early_close(decision_ms) ? 780 : 960
+int spy_sess_code = 0
+if not decision_weekend and not decision_holiday
+    if decision_lm >= 240 and decision_lm < 570
+        spy_sess_code := 1
+    else if decision_lm >= 570 and decision_lm < decision_close_min
+        spy_sess_code := 2
+    else if decision_lm >= decision_close_min and decision_lm < 1200
+        spy_sess_code := 3
 
-string SPY_sessionState = sess_CLOSED
-int spy_sess_code = f_session_code(int(decisionClock))
-if spy_sess_code == 1
-    SPY_sessionState := sess_PREOPEN
-else if spy_sess_code == 2
-    SPY_sessionState := sess_ACTIVE
-else if spy_sess_code == 3
-    SPY_sessionState := sess_POSTCLOSE
-
-int cur_hour_vix = na
-int cur_min_vix = na
-int vix_dow = na
-if not na(decisionClock)
-    int dt_vix = int(decisionClock)
-    cur_hour_vix := hour(int(dt_vix), "America/New_York")
-    cur_min_vix := minute(int(dt_vix), "America/New_York")
-    vix_dow := dayofweek(int(dt_vix), "America/New_York")
-
-string VIX_sessionState = sess_CLOSED
-int vix_sess_code = f_session_code(int(decisionClock))
-if vix_sess_code == 2
-    VIX_sessionState := sess_ACTIVE
-
-int cur_hour_dxy = na
-int cur_min_dxy = na
-int dxy_dow = na
-if not na(decisionClock)
-    int dt_dxy = int(decisionClock)
-    cur_hour_dxy := hour(int(dt_dxy), "America/New_York")
-    cur_min_dxy := minute(int(dt_dxy), "America/New_York")
-    dxy_dow := dayofweek(int(dt_dxy), "America/New_York")
-
-string DXY_sessionState = sess_CLOSED
-int dxy_dow2 = dayofweek(int(decisionClock), "America/New_York")
-bool dxy_holiday_closed = dxy_weekend_closed and (dxy_dow2 == dayofweek.sunday or dxy_dow2 == dayofweek.saturday)
-if not dxy_holiday_closed and not f_is_market_holiday(int(decisionClock))
-    DXY_sessionState := sess_ACTIVE
-
-int cur_hour_us10y = na
-int cur_min_us10y = na
-int us10y_dow = na
-if not na(decisionClock)
-    int dt_us10y = int(decisionClock)
-    cur_hour_us10y := hour(int(dt_us10y), "America/New_York")
-    cur_min_us10y := minute(int(dt_us10y), "America/New_York")
-    us10y_dow := dayofweek(int(dt_us10y), "America/New_York")
-
+string SPY_sessionState = spy_sess_code == 1 ? sess_PREOPEN : spy_sess_code == 2 ? sess_ACTIVE : spy_sess_code == 3 ? sess_POSTCLOSE : sess_CLOSED
+string VIX_sessionState = spy_sess_code == 2 ? sess_ACTIVE : sess_CLOSED
+string DXY_sessionState = not (dxy_weekend_closed and decision_weekend) and not decision_holiday ? sess_ACTIVE : sess_CLOSED
 string US10Y_sessionState = sess_CLOSED
-int us10y_dow2 = dayofweek(int(decisionClock), "America/New_York")
-bool us10y_holiday_closed = us10y_weekend_closed and (us10y_dow2 == dayofweek.sunday or us10y_dow2 == dayofweek.saturday)
-if not us10y_holiday_closed and not f_is_market_holiday(int(decisionClock))
-    int u_hh = hour(int(decisionClock), "America/New_York")
-    int u_mm = minute(int(decisionClock), "America/New_York")
-    int u_lm = u_hh * 60 + u_mm
-    if not (u_lm >= 1020 and u_lm < 1080)
+if not (us10y_weekend_closed and decision_weekend) and not decision_holiday
+    if not (decision_lm >= 1020 and decision_lm < 1080)
         US10Y_sessionState := sess_ACTIVE
 
 
@@ -707,8 +801,8 @@ var float[] arr_ux1 = array.new_float(0)
 
 // Compute BTC log returns across 1, 4 and 8 completed model bars.
 // Pair each return with the corresponding earlier stored signal.
-[bench_cf, bench_c2, bench_c5, bench_c9] = request.security(
-    bench_sym, model_tf, [close[1], close[2], close[5], close[9]])
+[bench_cf, bench_c2, bench_c5, bench_c9, bench_t1, bench_t2] = request.security(
+    bench_sym, model_tf, [close[1], close[2], close[5], close[9], time[1], time[2]])
 
 float ret1 = not na(bench_cf) and not na(bench_c2) and bench_c2 > 0 ? math.log(bench_cf / bench_c2) : na
 float ret4 = not na(bench_cf) and not na(bench_c5) and bench_c5 > 0 ? math.log(bench_cf / bench_c5) : na
@@ -729,23 +823,33 @@ if can_update
     model_event_pending := true
 
 bool pair_inserted_this_bar = false
+bool ic_changed_p1 = false
+bool ic_changed_p4 = false
+bool ic_changed_p8 = false
+bool ic_changed_px1 = false
+bool ic_changed_vx1 = false
+bool ic_changed_dx1 = false
+bool ic_changed_ux1 = false
 if model_event_pending and any_new and matured_1
     float s = array.get(arr_sig, N - 2)
     if not na(s)
         array.push(arr_p1, s)
         array.push(arr_p1, ret1)
+        ic_changed_p1 := true
         pair_inserted_this_bar := true
 if model_event_pending and any_new and matured_4
     float s = array.get(arr_sig, N - 5)
     if not na(s)
         array.push(arr_p4, s)
         array.push(arr_p4, ret4)
+        ic_changed_p4 := true
         pair_inserted_this_bar := true
 if model_event_pending and any_new and matured_8
     float s = array.get(arr_sig, N - 9)
     if not na(s)
         array.push(arr_p8, s)
         array.push(arr_p8, ret8)
+        ic_changed_p8 := true
         pair_inserted_this_bar := true
 
 if model_event_pending and spx_new and matured_1
@@ -753,24 +857,28 @@ if model_event_pending and spx_new and matured_1
     if not na(cp)
         array.push(arr_px1, cp)
         array.push(arr_px1, ret1)
+        ic_changed_px1 := true
         pair_inserted_this_bar := true
 if model_event_pending and vix_new and matured_1
     float cv = array.get(arr_cvx, N - 2)
     if not na(cv)
         array.push(arr_vx1, cv)
         array.push(arr_vx1, ret1)
+        ic_changed_vx1 := true
         pair_inserted_this_bar := true
 if model_event_pending and dxy_new and matured_1
     float cd = array.get(arr_cdx, N - 2)
     if not na(cd)
         array.push(arr_dx1, cd)
         array.push(arr_dx1, ret1)
+        ic_changed_dx1 := true
         pair_inserted_this_bar := true
 if model_event_pending and us10y_new and matured_1
     float cu = array.get(arr_cux, N - 2)
     if not na(cu)
         array.push(arr_ux1, cu)
         array.push(arr_ux1, ret1)
+        ic_changed_ux1 := true
         pair_inserted_this_bar := true
 
 if pair_inserted_this_bar
@@ -799,18 +907,14 @@ if array.size(arr_ux1) > 2000
     array.shift(arr_ux1)
     array.shift(arr_ux1)
 
-// Aggregate IC uses 1, 4 and 8 model bars; factor IC uses one bar.
-int n_valid1 = f_count_valid(arr_p1, pred_win)
-int n_valid4 = f_count_valid(arr_p4, pred_win)
-int n_valid8 = f_count_valid(arr_p8, pred_win)
-float ic1 = f_compute_ic(arr_p1, pred_win)
-float ic4 = f_compute_ic(arr_p4, pred_win)
-float ic8 = f_compute_ic(arr_p8, pred_win)
-
-float ic_spx = f_compute_ic(arr_px1, pred_win)
-float ic_vix = f_compute_ic(arr_vx1, pred_win)
-float ic_dxy = f_compute_ic(arr_dx1, pred_win)
-float ic_us10y = f_compute_ic(arr_ux1, pred_win)
+// Refresh only windows whose contents changed, including full-window eviction.
+[ic1, n_valid1] = f_ic_cached(arr_p1, pred_win, ic_changed_p1)
+[ic4, n_valid4] = f_ic_cached(arr_p4, pred_win, ic_changed_p4)
+[ic8, n_valid8] = f_ic_cached(arr_p8, pred_win, ic_changed_p8)
+[ic_spx, n_valid_spx] = f_ic_cached(arr_px1, pred_win, ic_changed_px1)
+[ic_vix, n_valid_vix] = f_ic_cached(arr_vx1, pred_win, ic_changed_vx1)
+[ic_dxy, n_valid_dxy] = f_ic_cached(arr_dx1, pred_win, ic_changed_dx1)
+[ic_us10y, n_valid_us10y] = f_ic_cached(arr_ux1, pred_win, ic_changed_ux1)
 
 
 // 10 / BTC-TradFi coupling
@@ -852,16 +956,33 @@ float coup_w_us10y = 0.15
 // Verify the return interval from time_close rather than assuming a full hour.
 // Shortened or discontinuous intervals are counted separately and excluded
 // from primary correlation, including early-close session bars.
-[b_c1, b_t1, b_c2, b_t2] = request.security(bench_sym, coupling_tf, [close[1], time[1], close[2], time[2]])
-[f_sp_c1, f_sp_t1, f_sp_c2, f_sp_t2, f_sp_tcc1, f_sp_tcc2] = request.security(spx_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
-[f_vx_c1, f_vx_t1, f_vx_c2, f_vx_t2, f_vx_tcc1, f_vx_tcc2] = request.security(vix_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
-[f_dx_c1, f_dx_t1, f_dx_c2, f_dx_t2, f_dx_tcc1, f_dx_tcc2] = request.security(dxy_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
-[f_uy_c1, f_uy_t1, f_uy_c2, f_uy_t2, f_uy_tcc1, f_uy_tcc2] = request.security(us10y_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
+// Reuse model request fields when the context is identical. Otherwise use
+// the independent coupling context, including for non-hourly model settings.
+bool coup_same_context = model_tf == coupling_tf
+[b_c1, b_t1, b_c2, b_t2] = if coup_same_context
+    [bench_cf, bench_t1, bench_c2, bench_t2]
+else
+    request.security(bench_sym, coupling_tf, [close[1], time[1], close[2], time[2]])
+[f_sp_c1, f_sp_t1, f_sp_c2, f_sp_t2, f_sp_tcc1, f_sp_tcc2] = if coup_same_context
+    [spx_cf, spx_tc, spx_c2_confirmed, spx_t2_confirmed, spx_tcc, spx_tcc2_confirmed]
+else
+    request.security(spx_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
+[f_vx_c1, f_vx_t1, f_vx_c2, f_vx_t2, f_vx_tcc1, f_vx_tcc2] = if coup_same_context
+    [vix_cf, vix_tc, vix_c2_confirmed, vix_t2_confirmed, vix_tcc, vix_tcc2_confirmed]
+else
+    request.security(vix_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
+[f_dx_c1, f_dx_t1, f_dx_c2, f_dx_t2, f_dx_tcc1, f_dx_tcc2] = if coup_same_context
+    [dxy_cf, dxy_tc, dxy_c2_confirmed, dxy_t2_confirmed, dxy_tcc, dxy_tcc2_confirmed]
+else
+    request.security(dxy_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
+[f_uy_c1, f_uy_t1, f_uy_c2, f_uy_t2, f_uy_tcc1, f_uy_tcc2] = if coup_same_context
+    [us10y_cf, us10y_tc, us10y_c2_confirmed, us10y_t2_confirmed, us10y_tcc, us10y_tcc2_confirmed]
+else
+    request.security(us10y_ticker, coupling_tf, [close[1], time[1], close[2], time[2], time_close[1], time_close[2]])
 
 // Read BTC 5-minute endpoints through the merged series on fine charts.
 // On larger charts, use intrabar arrays to retain the intermediate closes.
-float btc5m_close = request.security(bench_sym, "5", close)
-int   btc5m_time  = request.security(bench_sym, "5", time)
+[btc5m_close, btc5m_time] = request.security(bench_sym, "5", [close, time])
 
 // Retain up to 400 confirmed BTC 5-minute closes keyed by actual close time.
 // A missing endpoint disqualifies a pair; historical coverage is finite.
@@ -872,22 +993,16 @@ int BTC_KEEP_MAX = 400
 
 bool p4r3_intrabar_path = timeframe.in_seconds() > 900
 
-// Request the available 5-minute intrabars; array length depends on the feed and Pine limits.
-array<float> p4r3_lt_close = request.security_lower_tf(bench_sym, "5", close, ignore_invalid_timeframe=true)
-array<int>   p4r3_lt_time  = request.security_lower_tf(bench_sym, "5", time_close, ignore_invalid_timeframe=true)
-
 // Check recent timestamps for duplicate endpoints and enforce the cache cap.
 f_p4r3_ingest(float c, int ct) =>
+    var int latest_accepted = na
     if not na(c) and not na(ct) and c > 0
-        bool p4r3_dup = false
         int p4r3_n_k = array.size(btc_keep_time)
-        if p4r3_n_k > 0
-            int p4r3_scan_from = math.max(0, p4r3_n_k - 30)
-            for i = p4r3_scan_from to p4r3_n_k - 1
-                if array.get(btc_keep_time, i) == ct
-                    p4r3_dup := true
-                    break
+        bool strictly_new = na(latest_accepted) or ct > latest_accepted
+        // Only nonmonotone/duplicate timestamps need the exact suffix search.
+        bool p4r3_dup = not strictly_new and p4r3_n_k > 0 and array.lastindexof(btc_keep_time, ct) >= math.max(0, p4r3_n_k - 30)
         if not p4r3_dup
+            latest_accepted := na(latest_accepted) ? ct : math.max(latest_accepted, ct)
             array.push(btc_keep_close, c)
             array.push(btc_keep_time, ct)
             while array.size(btc_keep_close) > BTC_KEEP_MAX
@@ -904,6 +1019,8 @@ if coup_runtime_enabled and not p4r3_intrabar_path
 // On larger charts, ingest intrabars up to the confirmation horizon.
 // Use a conservative horizon live to exclude forming BTC bars.
 if coup_runtime_enabled and p4r3_intrabar_path
+    // This branch is fixed by the chart timeframe and user inputs.
+    [p4r3_lt_close, p4r3_lt_time] = request.security_lower_tf(bench_sym, "5", [close, time_close], ignore_invalid_timeframe=true)
     int p4r3_n_lt = array.size(p4r3_lt_time)
     if p4r3_n_lt > 0
         int p4r3_horizon = barstate.isrealtime ? btc5m_time : time_close
@@ -915,14 +1032,8 @@ if coup_runtime_enabled and p4r3_intrabar_path
 
 // Match absolute close times exactly, including source boundaries at :15 or :30.
 f_btc_close_at(int target_ms) =>
-    float result = na
-    int n_keep = array.size(btc_keep_time)
-    if n_keep > 0
-        for i = 0 to n_keep - 1
-            if array.get(btc_keep_time, i) == target_ms
-                result := array.get(btc_keep_close, i)
-                break
-    result
+    int idx = array.size(btc_keep_time) > 0 ? array.indexof(btc_keep_time, target_ms) : -1
+    idx >= 0 ? array.get(btc_keep_close, idx) : na
 
 // Compute BTC log return from the two exact positive close endpoints; omit incomplete pairs.
 f_btc_ret_over(int f_start_ms) =>
@@ -1012,15 +1123,19 @@ float coup_rb = coup_btc_ok ? math.log(b_c1 / b_c2) : na
 // cover [previous source close, current source close]. Short or discontinuous
 // intervals are recorded outside the primary correlation sample.
 bool sp_new_bar = not na(f_sp_t1) and (na(coup_seen_sp) or f_sp_t1 != coup_seen_sp)
-float sp_btc_ret = not na(f_sp_t1) ? f_btc_ret_over(int(f_sp_t1)) : na
 bool sp_v2 = not na(f_sp_t1) and not na(f_sp_t2) and f_sp_t1 - f_sp_t2 == coup_bar_ms
 bool sp_v4 = not na(f_sp_c1) and not na(f_sp_c2) and f_sp_c1 > 0 and f_sp_c2 > 0
 bool sp_v5_dur = not na(f_sp_t1) and not na(f_sp_tcc1) and f_sp_tcc1 - f_sp_t1 == coup_bar_ms
 bool sp_v5_cont = not na(f_sp_t1) and not na(f_sp_tcc2) and f_sp_tcc2 == f_sp_t1
 bool sp_interval_bad = not (sp_v5_dur and sp_v5_cont)
-bool sp_pair_ok = sp_v2 and sp_v4 and sp_v5_dur and sp_v5_cont and not na(sp_btc_ret)
+// Lookup is needed only when this observation can enter the pair buffer.
+bool coup_changed_sp = false
 if coup_runtime_enabled and sp_new_bar
+    bool interval_and_prices_ok = sp_v2 and sp_v4 and sp_v5_dur and sp_v5_cont
+    float sp_btc_ret = interval_and_prices_ok ? f_btc_ret_over(int(f_sp_t1)) : na
+    bool sp_pair_ok = interval_and_prices_ok and not na(sp_btc_ret)
     if sp_pair_ok
+        coup_changed_sp := true
         float rf = math.log(f_sp_c1 / f_sp_c2)
         coup_arr_sp.push(sp_btc_ret)
         coup_arr_sp.push(rf)
@@ -1042,15 +1157,19 @@ if coup_runtime_enabled and sp_new_bar
 
 // VIX uses the same interval and price checks on its own session grid.
 bool vx_new_bar = not na(f_vx_t1) and (na(coup_seen_vx) or f_vx_t1 != coup_seen_vx)
-float vx_btc_ret = not na(f_vx_t1) ? f_btc_ret_over(int(f_vx_t1)) : na
 bool vx_v2 = not na(f_vx_t1) and not na(f_vx_t2) and f_vx_t1 - f_vx_t2 == coup_bar_ms
 bool vx_v4 = not na(f_vx_c1) and not na(f_vx_c2) and f_vx_c1 > 0 and f_vx_c2 > 0
 bool vx_v5_dur = not na(f_vx_t1) and not na(f_vx_tcc1) and f_vx_tcc1 - f_vx_t1 == coup_bar_ms
 bool vx_v5_cont = not na(f_vx_t1) and not na(f_vx_tcc2) and f_vx_tcc2 == f_vx_t1
 bool vx_interval_bad = not (vx_v5_dur and vx_v5_cont)
-bool vx_pair_ok = vx_v2 and vx_v4 and vx_v5_dur and vx_v5_cont and not na(vx_btc_ret)
+// Lookup is needed only when this observation can enter the pair buffer.
+bool coup_changed_vx = false
 if coup_runtime_enabled and vx_new_bar
+    bool interval_and_prices_ok = vx_v2 and vx_v4 and vx_v5_dur and vx_v5_cont
+    float vx_btc_ret = interval_and_prices_ok ? f_btc_ret_over(int(f_vx_t1)) : na
+    bool vx_pair_ok = interval_and_prices_ok and not na(vx_btc_ret)
     if vx_pair_ok
+        coup_changed_vx := true
         float rf = math.log(f_vx_c1 / f_vx_c2)
         coup_arr_vx.push(vx_btc_ret)
         coup_arr_vx.push(rf)
@@ -1072,15 +1191,19 @@ if coup_runtime_enabled and vx_new_bar
 
 // DXY uses the common interval checks, including close-time contiguity.
 bool dx_new_bar = not na(f_dx_t1) and (na(coup_seen_dx) or f_dx_t1 != coup_seen_dx)
-float dx_btc_ret = not na(f_dx_t1) ? f_btc_ret_over(int(f_dx_t1)) : na
 bool dx_v2 = not na(f_dx_t1) and not na(f_dx_t2) and f_dx_t1 - f_dx_t2 == coup_bar_ms
 bool dx_v4 = not na(f_dx_c1) and not na(f_dx_c2) and f_dx_c1 > 0 and f_dx_c2 > 0
 bool dx_v5_dur = not na(f_dx_t1) and not na(f_dx_tcc1) and f_dx_tcc1 - f_dx_t1 == coup_bar_ms
 bool dx_v5_cont = not na(f_dx_t1) and not na(f_dx_tcc2) and f_dx_tcc2 == f_dx_t1
 bool dx_interval_bad = not (dx_v5_dur and dx_v5_cont)
-bool dx_pair_ok = dx_v2 and dx_v4 and dx_v5_dur and dx_v5_cont and not na(dx_btc_ret)
+// Lookup is needed only when this observation can enter the pair buffer.
+bool coup_changed_dx = false
 if coup_runtime_enabled and dx_new_bar
+    bool interval_and_prices_ok = dx_v2 and dx_v4 and dx_v5_dur and dx_v5_cont
+    float dx_btc_ret = interval_and_prices_ok ? f_btc_ret_over(int(f_dx_t1)) : na
+    bool dx_pair_ok = interval_and_prices_ok and not na(dx_btc_ret)
     if dx_pair_ok
+        coup_changed_dx := true
         float rf = math.log(f_dx_c1 / f_dx_c2)
         coup_arr_dx.push(dx_btc_ret)
         coup_arr_dx.push(rf)
@@ -1104,15 +1227,19 @@ if coup_runtime_enabled and dx_new_bar
 // yield in basis points (percentage-point change × 100); log yield return
 // is retained as a separate diagnostic.
 bool uy_new_bar = not na(f_uy_t1) and (na(coup_seen_uy) or f_uy_t1 != coup_seen_uy)
-float uy_btc_ret = not na(f_uy_t1) ? f_btc_ret_over(int(f_uy_t1)) : na
 bool uy_v2 = not na(f_uy_t1) and not na(f_uy_t2) and f_uy_t1 - f_uy_t2 == coup_bar_ms
 bool uy_v4 = not na(f_uy_c1) and not na(f_uy_c2) and f_uy_c1 > 0 and f_uy_c2 > 0
 bool uy_v5_dur = not na(f_uy_t1) and not na(f_uy_tcc1) and f_uy_tcc1 - f_uy_t1 == coup_bar_ms
 bool uy_v5_cont = not na(f_uy_t1) and not na(f_uy_tcc2) and f_uy_tcc2 == f_uy_t1
 bool uy_interval_bad = not (uy_v5_dur and uy_v5_cont)
-bool uy_pair_ok = uy_v2 and uy_v4 and uy_v5_dur and uy_v5_cont and not na(uy_btc_ret)
+// Lookup is needed only when this observation can enter the pair buffer.
+bool coup_changed_uy = false
 if coup_runtime_enabled and uy_new_bar
+    bool interval_and_prices_ok = uy_v2 and uy_v4 and uy_v5_dur and uy_v5_cont
+    float uy_btc_ret = interval_and_prices_ok ? f_btc_ret_over(int(f_uy_t1)) : na
+    bool uy_pair_ok = interval_and_prices_ok and not na(uy_btc_ret)
     if uy_pair_ok
+        coup_changed_uy := true
         float rf_log = math.log(f_uy_c1 / f_uy_c2)
         float rf_bp = (f_uy_c1 - f_uy_c2) * 100.0
         coup_arr_uy_log.push(uy_btc_ret)
@@ -1138,84 +1265,31 @@ if coup_runtime_enabled and uy_new_bar
         coup_align_off_uy := f_uy_t1 - b_t1
         coup_align_seen_uy += 1
 
-// Estimate Pearson rho on recent ordered pairs; require nonzero variance in both series.
-f_coup_pearson(float[] pairs, int max_pairs) =>
-    int n = array.size(pairs)
-    int total_pairs = n / 2
-    int lim = math.min(total_pairs, max_pairs)
-    float result = na
-    if lim >= 2
-        int start_pair = total_pairs - lim
-        float sum_b = 0.0
-        float sum_f = 0.0
-        float sum_bb = 0.0
-        float sum_ff = 0.0
-        float sum_bf = 0.0
-        int cnt = 0
-        for i = start_pair to total_pairs - 1
-            float rb = array.get(pairs, 2 * i)
-            float rf = array.get(pairs, 2 * i + 1)
-            if not na(rb) and not na(rf)
-                sum_b += rb
-                sum_f += rf
-                sum_bb += rb * rb
-                sum_ff += rf * rf
-                sum_bf += rb * rf
-                cnt += 1
-        if cnt >= 2
-            float mb = sum_b / cnt
-            float mf = sum_f / cnt
-            float cov = sum_bf / cnt - mb * mf
-            float vb = sum_bb / cnt - mb * mb
-            float vf = sum_ff / cnt - mf * mf
-            if vb > 1e-10 and vf > 1e-10
-                result := cov / math.sqrt(vb * vf)
-    result
+// Both full and split-window correlations use the identical retained sample.
+// A rejected source observation changes diagnostics, not the pair cache.
+f_coup_cached(float[] pairs, int max_pairs, bool changed) =>
+    [rho, count, r1, r2] = f_stats_cached(pairs, max_pairs, changed, 2, true)
+    var bool stable = false
+    var string status = "INSUFFICIENT"
+    if changed
+        int n = array.size(pairs) / 2
+        stable := false
+        status := "INSUFFICIENT"
+        if n >= coup_n_min_stable
+            if not na(r1) and not na(r2)
+                int s1 = r1 > 0 ? 1 : r1 < 0 ? -1 : 0
+                int s2 = r2 > 0 ? 1 : r2 < 0 ? -1 : 0
+                stable := s1 == s2 and math.abs(r1 - r2) <= coup_stability_delta
+            status := stable ? "STABLE" : "UNSTABLE"
+    [rho, stable, status, r1, r2]
 
-// Compare rho in the two halves of the sample. Stability requires agreement
-// in sign and a difference within the chosen tolerance; this is a heuristic,
-// not a statistical confidence interval.
-f_coup_stable(float[] pairs, int max_pairs) =>
-    int n = array.size(pairs) / 2
-    bool stable = false
-    string status = "INSUFFICIENT"
-    float r1 = na
-    float r2 = na
-    if n >= coup_n_min_stable
-        int half = n / 2
-        float[] first_half = array.new_float(0)
-        float[] second_half = array.new_float(0)
-        for i = 0 to half - 1
-            first_half.push(array.get(pairs, 2 * i))
-            first_half.push(array.get(pairs, 2 * i + 1))
-        for i = half to n - 1
-            second_half.push(array.get(pairs, 2 * i))
-            second_half.push(array.get(pairs, 2 * i + 1))
-        r1 := f_coup_pearson(first_half, half)
-        r2 := f_coup_pearson(second_half, n - half)
-        if not na(r1) and not na(r2)
-            int s1 = r1 > 0 ? 1 : r1 < 0 ? -1 : 0
-            int s2 = r2 > 0 ? 1 : r2 < 0 ? -1 : 0
-            if s1 == s2 and math.abs(r1 - r2) <= coup_stability_delta
-                stable := true
-                status := "STABLE"
-            else
-                status := "UNSTABLE"
-        else
-            status := "UNSTABLE"
-    [stable, status, r1, r2]
+[coup_sp_rho_raw, f_sp_stable, f_sp_status, f_sp_r1, f_sp_r2] = f_coup_cached(coup_arr_sp, coupling_window, coup_changed_sp)
+[coup_vx_rho_raw, f_vx_stable, f_vx_status, f_vx_r1, f_vx_r2] = f_coup_cached(coup_arr_vx, coupling_window, coup_changed_vx)
+[coup_dx_rho_raw, f_dx_stable, f_dx_status, f_dx_r1, f_dx_r2] = f_coup_cached(coup_arr_dx, coupling_window, coup_changed_dx)
+[coup_uy_rho_raw, f_uy_stable, f_uy_status, f_uy_r1, f_uy_r2] = f_coup_cached(coup_arr_uy_bp, coupling_window, coup_changed_uy)
 
-// Report rho only when its minimum sample size is met.
-[f_sp_stable, f_sp_status, f_sp_r1, f_sp_r2] = f_coup_stable(coup_arr_sp, coupling_window)
-[f_vx_stable, f_vx_status, f_vx_r1, f_vx_r2] = f_coup_stable(coup_arr_vx, coupling_window)
-[f_dx_stable, f_dx_status, f_dx_r1, f_dx_r2] = f_coup_stable(coup_arr_dx, coupling_window)
-[f_uy_stable, f_uy_status, f_uy_r1, f_uy_r2] = f_coup_stable(coup_arr_uy_bp, coupling_window)
-
-float coup_sp_rho_raw = f_coup_pearson(coup_arr_sp, coupling_window)
-float coup_vx_rho_raw = f_coup_pearson(coup_arr_vx, coupling_window)
-float coup_dx_rho_raw = f_coup_pearson(coup_arr_dx, coupling_window)
-float coup_uy_rho_raw = f_coup_pearson(coup_arr_uy_bp, coupling_window)  // Primary yield-change comparison (basis points)
-float coup_uy_rho_log = f_coup_pearson(coup_arr_uy_log, coupling_window)  // Alternative yield log-return diagnostic
+// Retain the alternative log-return diagnostic on the same mutation clock.
+[coup_uy_rho_log, coup_uy_log_count, coup_uy_log_r1, coup_uy_log_r2] = f_stats_cached(coup_arr_uy_log, coupling_window, coup_changed_uy, 2, false)
 
 int coup_sp_n = array.size(coup_arr_sp) / 2
 int coup_vx_n = array.size(coup_arr_vx) / 2
@@ -1304,7 +1378,7 @@ if dx_rep and uy_rep and dx_sg * uy_sg < 0
     coup_K_conflicts += 1
 
 // Summarize magnitude, coverage, sign conflicts and freshness; distinguish weak from unavailable evidence.
-int coup_decision_ms = int(barstate.isrealtime ? timenow : time_close)
+int coup_decision_ms = int(decisionClock)
 bool coup_fresh_pair = not na(coup_last_valid) and coup_decision_ms - coup_last_valid <= 2 * coup_bar_ms
 bool coup_all_expected_stale = SPY_dataStatus == "EXPECTED_STALE" and VIX_dataStatus == "EXPECTED_STALE" and DXY_dataStatus == "EXPECTED_STALE" and US10Y_dataStatus == "EXPECTED_STALE"
 int coup_n_reported = (sp_rep ? 1 : 0) + (vx_rep ? 1 : 0) + (dx_rep ? 1 : 0) + (uy_rep ? 1 : 0)
@@ -1424,7 +1498,7 @@ float wd_us10y = na(ic_us10y) ? 0.0 : math.max(0.0, ic_us10y)
 // Use the smallest matured sample count to gauge adaptation evidence.
 // Keep adaptation inactive below 50 pairs; cap the blending coefficient at 0.8.
 
-int eff_n = math.min(n_valid1, math.min(f_count_valid(arr_px1, pred_win), math.min(f_count_valid(arr_vx1, pred_win), math.min(f_count_valid(arr_dx1, pred_win), f_count_valid(arr_ux1, pred_win)))))
+int eff_n = math.min(n_valid1, math.min(n_valid_spx, math.min(n_valid_vix, math.min(n_valid_dxy, n_valid_us10y))))
 
 float lambda = 0.0
 if eff_n >= 50
@@ -2044,7 +2118,7 @@ int mom_transparency = tfps_accel > 0.02 ? 5 : tfps_accel < -0.02 ? 55 : 30
 color state_col_base = tfps_state > 0.2 ? color.new(support_col, mom_transparency) : tfps_state < -0.2 ? color.new(headwind_col, mom_transparency) : color.new(neutral_col, mom_transparency)
 bool v156_any_expected_now = SPY_expectedToPublishNow or VIX_expectedToPublishNow or DXY_expectedToPublishNow or US10Y_expectedToPublishNow
 bool v156_calendar_ok = HOLIDAY_CALENDAR_STATUS == "CALENDAR_OK"
-bool v156_known_weekend = f_is_known_weekend(int(decisionClock))
+bool v156_known_weekend = decision_weekend
 // A closed session with an unknown calendar stays UNKNOWN_CALENDAR only when the
 // closure is not a known weekly weekend; known weekends classify as MARKET_CLOSED.
 string v156_displayState = macroActivity != "MACRO_ACTIVITY_CLOSED" ? "ACTIVE" : not (v156_calendar_ok or v156_known_weekend) ? "UNKNOWN_CALENDAR" : v156_any_expected_now ? "DATA_UNAVAILABLE" : "MARKET_CLOSED"
@@ -2604,7 +2678,7 @@ f_render_chips(table tbl, int row) =>
 f_render_identity(table tbl, int row, string prof_tag, string tf_lbl) =>
     int r = row
     table.merge_cells(tbl, 0, r, 4, r)
-    table.cell(tbl, 0, r, "TFPS v90 1.3 · " + prof_tag + " · " + tf_lbl,
+    table.cell(tbl, 0, r, "TFPS v90 1.3.1 · " + prof_tag + " · " + tf_lbl,
         text_color=tc2, bgcolor=hbg, text_size=size.small, text_halign=text.align_center)
     table.cell_set_tooltip(tbl, 0, r, tp_identity)
     r += 1

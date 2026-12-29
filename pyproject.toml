@@ -11,7 +11,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tfps-tradfi-pressure-score"
-version = "1.3.0"
+version = "1.3.1"
 description = "Reproducible validation and research tooling for the TFPS (TradFi Pressure Score) Pine v6 indicator."
 readme = "README.md"
 license = { text = "Apache-2.0" }

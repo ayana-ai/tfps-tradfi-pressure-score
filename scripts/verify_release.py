@@ -24,8 +24,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SOURCE_PATH = os.path.join(REPO_ROOT, "src", "TFPS_TradFi_Pressure_Score.pine")
 MANIFEST_PATH = os.path.join(REPO_ROOT, "releases", "RELEASE_MANIFEST.json")
 
-CANONICAL_SOURCE_SHA256 = "4b627c0e6b1e5e640b200bf9fbdf6e69e044c445a9b4ff8ae97956db8d9c86bb"
-CANONICAL_SOURCE_SIZE = 150228
+CANONICAL_SOURCE_SHA256 = "f7e89e092a37b48af2da38a774cbd93b90a01b2df7b72023c933f4986b91d1e0"
+CANONICAL_SOURCE_SIZE = 155429
 
 EXPECTED_STRUCTURE = [
     ".gitattributes",
@@ -84,8 +84,11 @@ EXPECTED_STRUCTURE = [
     "tests/unit/test_model_core_mirrors.py",
     "tests/unit/test_temporal_contracts.py",
     "tests/unit/test_why_identity.py",
+    "tests/unit/test_replay_clock_mirrors.py",
+    "tests/unit/test_incremental_moments_parity.py",
     "validation/README.md",
     "validation/VALIDATION_REPORT_1.3.md",
+    "validation/VALIDATION_REPORT_1.3.1.md",
     "validation/coupling_parity/README.md",
     "validation/coupling_parity/sa1_reference/coupling_ref.py",
     "validation/coupling_parity/sa1_reference/fixtures/F1_baseline_konzentriert.json",
@@ -178,17 +181,29 @@ def check_manifest():
     if src.get("size_bytes") != CANONICAL_SOURCE_SIZE:
         failures.append("manifest canonical_source.size_bytes mismatch")
 
-    # Verify the included manual TradingView observation as a file, not as a compiler verdict.
+    # v1.3.1: the operator runtime-verified the RC4 candidate (profiler + Bar Replay);
+    # the release source is that candidate minus two version labels (LABEL_ONLY_DIFF).
+    # Verify the recorded relationship and that the release source hash matches the
+    # canonical source. The historical v1.3.0 render evidence is retained as reference.
     runtime = manifest.get("tradingview_verification", {})
-    evidence_path = runtime.get("evidence")
-    if evidence_path != "validation/realtime_reload/final-tradingview-render.webp":
-        failures.append("manifest TradingView evidence path mismatch")
-    elif not os.path.isfile(os.path.join(REPO_ROOT, evidence_path)):
-        failures.append("TradingView evidence file missing")
-    elif sha256_file(os.path.join(REPO_ROOT, evidence_path)) != runtime.get("evidence_sha256"):
-        failures.append("TradingView evidence hash mismatch")
-    if runtime.get("source_sha256_author_confirmed") != CANONICAL_SOURCE_SHA256:
-        failures.append("TradingView observation source identity mismatch")
+    release_src = runtime.get("release_source", {})
+    operator_cand = runtime.get("operator_verified_candidate", {})
+    prior = runtime.get("prior_release_reference", {})
+    if release_src.get("sha256") != CANONICAL_SOURCE_SHA256:
+        failures.append("TradingView release_source sha256 does not match canonical source")
+    if release_src.get("relationship_to_verified_candidate") != "LABEL_ONLY_DIFF":
+        failures.append("TradingView release_source must document LABEL_ONLY_DIFF relationship")
+    if not operator_cand.get("sha256"):
+        failures.append("TradingView operator_verified_candidate sha256 missing")
+    if prior.get("v1.3.0_source_sha256") != "4b627c0e6b1e5e640b200bf9fbdf6e69e044c445a9b4ff8ae97956db8d9c86bb":
+        failures.append("TradingView prior v1.3.0 source identity mismatch")
+    prior_evidence = prior.get("v1.3.0_evidence")
+    if prior_evidence != "validation/realtime_reload/final-tradingview-render.webp":
+        failures.append("manifest TradingView prior evidence path mismatch")
+    elif not os.path.isfile(os.path.join(REPO_ROOT, prior_evidence)):
+        failures.append("TradingView prior evidence file missing")
+    elif sha256_file(os.path.join(REPO_ROOT, prior_evidence)) != prior.get("v1.3.0_evidence_sha256"):
+        failures.append("TradingView prior evidence hash mismatch")
 
     # License consistency
     lic = manifest.get("license", {})
