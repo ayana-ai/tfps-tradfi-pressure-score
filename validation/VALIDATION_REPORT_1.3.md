@@ -180,8 +180,8 @@ The direct golden-oracle runner also completed **3,148 individual assertions, 0 
    selected feeds; realtime observations may differ from reconstructed
    history.
 7. **Runtime coverage.** The final compile/render check is a 1h/1h observation. Historical matrix and out-of-calendar weekend replays remain distinct from that evidence.
-8. **Pine Profiler execution timeout (operator-reported).** Under TradingView's Pine Profiler, TFPS exceeded the execution-time allowance of the operator's account; ordinary realtime chart operation was observed to work. The precise bottleneck and the contribution of profiling overhead remain unverified. Tracked as a public GitHub issue; targeted reproduction is reserved for v1.3.1.
-9. **Bar Replay IMPULSE histogram (operator-reported).** In Bar Replay (1h chart, fixed 1h analysis timeframe, follow-chart disabled, 3× speed) STATE and the adaptive IMPULSE envelope remained visible and the research dashboard kept updating, but the IMPULSE histogram bars were absent. The underlying cause and the numerical-versus-presentation scope remain unverified. Tracked as a public GitHub issue; targeted reproduction is reserved for v1.3.1.
+8. **Pine Profiler execution timeout (operator-reported).** Under TradingView's Pine Profiler, TFPS exceeded the execution-time allowance of the operator's account; ordinary realtime chart operation was observed to work. The precise bottleneck and the contribution of profiling overhead remain unverified. Tracked as [issue #1](https://github.com/ayana-ai/tfps-tradfi-pressure-score/issues/1); targeted reproduction is reserved for v1.3.1.
+9. **Bar Replay IMPULSE histogram (operator-reported).** In Bar Replay (1h chart, fixed 1h analysis timeframe, follow-chart disabled, 3× speed) STATE and the adaptive IMPULSE envelope remained visible and the research dashboard kept updating, but the IMPULSE histogram bars were absent. The underlying cause and the numerical-versus-presentation scope remain unverified. Tracked as [issue #2](https://github.com/ayana-ai/tfps-tradfi-pressure-score/issues/2); targeted reproduction is reserved for v1.3.1.
 
 ## 8. Reproduction guide
 

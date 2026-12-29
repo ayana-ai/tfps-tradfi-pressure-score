@@ -41,8 +41,8 @@ Read the [quantitative verification report](../validation/VALIDATION_REPORT_1.3.
 
 Two operator-reported observations were disclosed immediately before publication. They are accepted for v1.3, tracked as public GitHub issues, and reserved for the v1.3.1 maintenance release. No mathematical semantics were modified in response.
 
-- **Pine Profiler execution timeout (issue A).** Under TradingView's Pine Profiler, TFPS exceeded the execution-time allowance of the operator's account. Ordinary realtime chart operation was observed to work. The precise bottleneck and the contribution of profiling overhead remain unverified.
-- **Bar Replay IMPULSE histogram (issue B).** In Bar Replay (chart 1h, fixed TFPS analysis timeframe 1h, follow-chart disabled, replay speed 3×) STATE and the adaptive IMPULSE envelope remained visible and the research dashboard kept updating, but the IMPULSE histogram bars were absent. The underlying cause and the numerical-versus-presentation scope remain unverified.
+- **Pine Profiler execution timeout ([#1](https://github.com/ayana-ai/tfps-tradfi-pressure-score/issues/1)).** Under TradingView's Pine Profiler, TFPS exceeded the execution-time allowance of the operator's account. Ordinary realtime chart operation was observed to work. The precise bottleneck and the contribution of profiling overhead remain unverified.
+- **Bar Replay IMPULSE histogram ([#2](https://github.com/ayana-ai/tfps-tradfi-pressure-score/issues/2)).** In Bar Replay (chart 1h, fixed TFPS analysis timeframe 1h, follow-chart disabled, replay speed 3×) STATE and the adaptive IMPULSE envelope remained visible and the research dashboard kept updating, but the IMPULSE histogram bars were absent. The underlying cause and the numerical-versus-presentation scope remain unverified.
 
 Full disclosure: [Limitations](../docs/LIMITATIONS.md) (items 22–23).
 

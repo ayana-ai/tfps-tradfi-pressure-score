@@ -63,8 +63,8 @@ Significant changes to the TFPS indicator and its verification tools.
   version labels, the display-only color change and the two weekend-display hunks.
 
 ### Known issues (operator-reported; v1.3.1 backlog)
-- **Pine Profiler execution timeout (issue A).** TFPS exceeded TradingView Pine Profiler's execution-time allowance on the operator's account; ordinary realtime chart operation worked. Bottleneck and profiling-overhead contribution unverified.
-- **Bar Replay IMPULSE histogram (issue B).** In Bar Replay (1h chart, fixed 1h analysis, follow-chart off, 3× speed) STATE, the adaptive envelope and the dashboard kept updating, but IMPULSE histogram bars were absent. Cause and numerical-vs-presentation scope unverified.
+- **Pine Profiler execution timeout ([#1](https://github.com/ayana-ai/tfps-tradfi-pressure-score/issues/1)).** TFPS exceeded TradingView Pine Profiler's execution-time allowance on the operator's account; ordinary realtime chart operation worked. Bottleneck and profiling-overhead contribution unverified.
+- **Bar Replay IMPULSE histogram ([#2](https://github.com/ayana-ai/tfps-tradfi-pressure-score/issues/2)).** In Bar Replay (1h chart, fixed 1h analysis, follow-chart off, 3× speed) STATE, the adaptive envelope and the dashboard kept updating, but IMPULSE histogram bars were absent. Cause and numerical-vs-presentation scope unverified.
 - Both are accepted for v1.3, tracked as public GitHub issues, and reserved for targeted reproduction in v1.3.1. No mathematical semantics were modified.
 
 
